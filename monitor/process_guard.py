@@ -152,9 +152,8 @@ def port_owner(port: int) -> str:
 async def wait_port_free(host: str, port: int):
     """启动前检查端口；被占用就每 5s 重试一次，最终仍被占则明确报错退出。
 
-    所有状态同时打到 stdout（print）：端口避让发生在 loguru 初始化之前
-    的场景（历史问题：曾把这条链路全部吞进隐藏窗口，用户只看到「全黑」），
-    print 能保证即使 loguru 尚未就绪，窗口里也有可见的过程输出。
+    端口避让阶段用 stdout（print）保证可见，即使 loguru 尚未就绪窗口里也有
+    过程输出；正常空闲不刷屏，仅重试、释放和占用/中止提示会输出。
     """
     def _echo(msg: str):
         ts = time.strftime('%H:%M:%S')
@@ -166,8 +165,6 @@ async def wait_port_free(host: str, port: int):
                 msg = f"端口 {port} 已释放，继续启动"
                 _echo(msg)
                 logger.info(msg)
-            else:
-                _echo(f"端口 {port} 空闲")
             return
         owner = port_owner(port)
         tip = f"（占用者：{owner}）" if owner else ""
@@ -269,5 +266,5 @@ def setup_logging(config):
                format=_fmt_file,
                rotation="00:00",
                retention=f"{log_cfg.get('backup_days', 7)} days")
-    logger.info("日志系统初始化完成")
+    logger.debug("日志系统初始化完成")
 

@@ -90,7 +90,7 @@ class HubBrowser:
         # 它会常驻一个独立 renderer 进程（实测 ~74-80MB），监控页全部用 new_page() 开
         await self._close_blank_pages()
         if self.headless:
-            logger.info("🧊 空白占位页已清理（独立 renderer -80MB）")
+            logger.debug("🧊 空白占位页已清理（独立 renderer -80MB）")
 
     async def _launch_context(self, user_data_dir: Path, profile: str):
         cfg = self.config.browser
@@ -113,7 +113,7 @@ class HubBrowser:
         channel = cfg.get('channel', 'chromium')
         if self.headless and profile == "shell":
             channel = "chromium-headless-shell"
-        logger.info(f"🧊 内存优化 profile={profile}, channel={channel}")
+        logger.debug(f"🧊 内存优化 profile={profile}, channel={channel}")
         return await self.playwright.chromium.launch_persistent_context(
             str(user_data_dir),
             channel=channel,

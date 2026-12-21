@@ -33,7 +33,7 @@ class Seeder:
     async def run(self, force: bool = False) -> dict:
         state = self.ledger.seed_state()
         if state.get('done') and not force:
-            logger.info(f"[播种] 已于之前完成（{state.get('counts')}），跳过")
+            logger.debug(f"[播种] 已于之前完成（{state.get('counts')}），跳过")
             return state
 
         counts: Dict[str, int] = {}
@@ -58,7 +58,7 @@ class Seeder:
                 if self._seed_one(plat, uid, post, pid, seeded):
                     added += 1
             counts[f'{platform}@{path}'] = added
-            logger.info(f"[播种] {platform} {path} 扫到 {n} 条 → 新增指纹 {added}")
+            logger.debug(f"[播种] {platform} {path} 扫到 {n} 条 → 新增指纹 {added}")
 
         state = {'done': time.time(), 'version': SEED_VERSION, 'counts': counts}
         self.ledger.set_seed_state(state)

@@ -78,7 +78,7 @@ class SDHub(SDQueryMixin, SDAdminMixin):
         r.add_get('/ui/sd/events', self.dashboard_events)
         # 按需二维码卡片：读登录流程落盘的 data/{platform}/qrcode.png（不常驻）
         r.add_get('/data/sd/qrcode/{platform}', self.qrcode_image)
-        logger.info("[sd] 聚合端点已注册（23 条）")
+        logger.debug("[sd] 聚合端点已注册（23 条）")
 
 
     def _render(self, template: str) -> str:

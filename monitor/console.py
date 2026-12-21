@@ -68,7 +68,7 @@ class Console:
         r.add_get('/ui/opener/{platform}', self.manual_browser)
         r.add_get('/api/config', self.api_config_get)
         r.add_post('/api/config', self.api_config_save)
-        logger.info("[控制台] 门户/登录/配置端点已注册")
+        logger.debug("[控制台] 门户/登录/配置端点已注册")
 
     # ---------- 门户 ----------
 
