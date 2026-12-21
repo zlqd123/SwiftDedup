@@ -19,15 +19,14 @@
 """
 
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
 from loguru import logger
 
 from . import fingerprint as FP
-from ..core.platform import DISPLAY_NAME as PLATFORM_NAME
-from ..core.platform import attr as _plat_attr
+from ..core.platform import DISPLAY_NAME as PLATFORM_NAME, attr as _plat_attr
 from .registry import SourceRegistry
 from .ledger import Ledger
 
@@ -73,9 +72,10 @@ class DedupEngine:
         self._unc_pending: dict = {}
         self._unc_first: float = 0.0
         self._unc_flushed_once: bool = False
-        # 同步突发兜底：窗口内同池各平台 canonical 发号计数（内存态，重启清零）
+        # 同步突发兜底：窗口内同池各平台已接收帖子（包括重复别名，重启清零）。
+        # 按接收的单调时钟回收；命中时另校验发布时间，兼容乱序抓取。
         self.burst_window = float(dd.get('sync_burst_window', 60))
-        self._canon_window: Dict[int, deque] = {}   # sid -> [(t, platform, rec)]
+        self._canon_window: Dict[int, deque] = {}   # sid -> [(seen_at, t, platform, rec)]
 
     @staticmethod
     def _default_cfg():
@@ -218,26 +218,41 @@ class DedupEngine:
 
     # ---------- 同步突发兜底（sync_burst） ----------
 
-    def _record_canonical(self, sid, platform: str, ts: float, rec: dict):
-        """窗口内 canonical 发号记录（burst 判定的状态源；内存态，重启清零）"""
+    def _record_burst(self, sid, platform: str, ts: float, rec: dict):
+        """记录唯一新帖；重复侧也计数，避免同一数量反复吞掉后续帖子。"""
+        if not sid or self.burst_window <= 0:
+            return
         dq = self._canon_window.setdefault(int(sid), deque())
-        dq.append((ts, platform, rec))
-        while dq and ts - dq[0][0] > self.burst_window:
+        now = time.monotonic()
+        while dq and now - dq[0][0] > self.burst_window:
             dq.popleft()
+        dq.append((now, ts, platform, rec))
 
     def _burst_hit(self, sid, platform: str, ts: float) -> Optional[dict]:
-        """同池其它平台在 burst 窗口内已发号、且计入当前帖后各平台发号数相等
-        → 返回作为 dup_of 的最近一条其它平台 canonical；否则 None"""
+        """逐平台比较窗口内已接收数；相等时指向最近的其它平台 canonical。
+
+        接收时间只用于回收，发布时间须满足 |Δt|≤窗口；不依赖到达顺序。
+        多个平台的计数必须分别相等，不能把其它平台的数量相加。
+        """
+        if self.burst_window <= 0:
+            return None
         dq = self._canon_window.get(int(sid))
         if not dq:
             return None
-        while dq and ts - dq[0][0] > self.burst_window:
+        now = time.monotonic()
+        while dq and now - dq[0][0] > self.burst_window:
             dq.popleft()
-        others = [(t, p, rec) for (t, p, rec) in dq if p != platform]
-        mine = len(dq) - len(others)
-        if others and mine + 1 == len(others):
-            return others[-1][2]
-        return None
+        records = [(t, p, rec) for _, t, p, rec in dq
+                   if abs(ts - t) <= self.burst_window
+                   and self.registry.sid_of(p, str(rec.get('uid'))) == int(sid)]
+        counts = Counter(p for _, p, _ in records)
+        peers = {p: n for p, n in counts.items() if p != platform}
+        if not peers or any(n != counts[platform] + 1 for n in peers.values()):
+            return None
+        # 别名用于计数，不作为 dup_of，避免形成别名链或用自己的镜像压制原帖。
+        candidates = [(t, rec) for t, p, rec in records
+                      if p != platform and rec.get('role') == 'canonical']
+        return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
     def _canonical(self, platform: str, pid: str, uid: str, post: dict, ts: float, *,
                    sid: Optional[int] = None, h: str = '', bag=None) -> dict:
@@ -250,9 +265,9 @@ class DedupEngine:
         aid = make_aggregate_id(sid, data_date, serial)
         rec = _canonical_rec(platform, pid, uid, sid, aid, ts, h)
         self.ledger.put_alias(platform, pid, rec)
-        self._store_fingerprint(f'sid:{sid}', platform, pid, uid, ts, h, bag)
+        self._store_fingerprint(f'acct:{platform}:{uid}', platform, pid, uid, ts, h, bag)
         self._log(platform, pid, uid, ts, 'canonical', sid=sid, aid=aid, post=post)
-        self._record_canonical(sid, platform, ts, rec)
+        self._record_burst(sid, platform, ts, rec)
         return {'decision': 'canonical', 'sid': str(sid), 'aid': aid}
 
     def _duplicate(self, platform: str, pid: str, uid: str, ts: float, post: dict,
@@ -267,6 +282,7 @@ class DedupEngine:
                           'aid': against.get('aid')},
                'reason': reason, 'score': round(float(score), 3)}
         self.ledger.put_alias(platform, pid, rec)
+        self._record_burst(sid, platform, ts, rec)
         self._log(platform, pid, uid, ts, 'duplicate', reason=reason,
                   score=round(float(score), 3),
                   dup_of=rec['dup_of'], post=post)
@@ -356,7 +372,9 @@ class DedupEngine:
         targets = [r for r in self.ledger.alias.values()
                    if r.get('role') == 'canonical' and r.get('platform') == platform
                    and str(r.get('uid')) == str(uid) and r.get('sid') != str(new_sid)]
-        for rec in targets:
+        for original in targets:
+            # put_alias 需要旧对象移除旧索引；不能先原地改写账本中的 sid。
+            rec = dict(original)
             old_sid = rec.get('sid')
             old_aid = rec.get('aid')
             ts = rec.get('t') or time.time()

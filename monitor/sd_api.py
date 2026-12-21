@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""sd 端点 + 尾注 + 面板（docs/phase2_spec.md §5 / §6 / §9）
+"""sd 端点 + 尾注 + 面板（端点总表见 README）
 
 对外职责：
 - /data/sd/...      聚合查询（先到为主）：sources / source/{sid} / posts / post / alias 反查
@@ -12,22 +12,22 @@
 手动放行的内容走同一下发路径，天然不叠加。
 """
 
+import asyncio
 import html as _html
 import json
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import quote
 
 from aiohttp import web
 from loguru import logger
 
-from .dedup.engine import pad_sid
-
+from . import templating as _tpl
 from .core.platform import (names as _plat_names, has as _plat_has,
                             attr as _plat_attr, display_name as _plat_display)
-import json as _json
+from .dedup import fingerprint as FP
+from .dedup.engine import pad_sid
 
 
 def _img_urls(platform, post, base) -> List[str]:
@@ -86,9 +86,6 @@ def _post_link(platform, post, pid: str):
         except Exception as e:
             logger.warning(f'[sd] 外链构造失败 {platform}: {e!r}')
     return post.get('url') or '', post.get('author') or ''
-
-
-from .dedup import fingerprint as FP
 
 
 class SDHub:
@@ -255,8 +252,10 @@ class SDHub:
         limit = self._int(request, 'limit', 20, 1, 100)
         before = self._float(request, 'before', None)
         before_pid = request.query.get('before_pid')
+        before_platform = request.query.get('before_platform')
         recs = self.ledger.timeline_for_sid(sid, limit=limit + 1, before_ts=before,
-                                            before_pid=before_pid)
+                                            before_pid=before_pid,
+                                            before_platform=before_platform)
         items = []
         for rec in recs[:limit]:
             item = await self._render_item(rec)
@@ -266,6 +265,7 @@ class SDHub:
         return web.json_response({'sid': sid, 'items': items,
                                   'next_before': last.get('t') if last else None,
                                   'next_before_pid': str(last.get('pid')) if last else None,
+                                  'next_before_platform': str(last.get('platform') or '') if last else None,
                                   'has_more': len(recs) > limit})
 
     async def post_detail(self, request):
@@ -527,7 +527,7 @@ class SDHub:
 
     def _nick_file(self, platform: str) -> Path:
         cfg = getattr(self.services.get(platform), 'config', None)
-        path = './data/{p}/watchlist.json'.format(p=platform)
+        path = str(self.config.data_root / platform / 'watchlist.json')
         try:
             path = str(cfg.watchlist.get('file', path))
         except Exception:
@@ -643,18 +643,15 @@ class SDHub:
 
     # ---------- ui：面板 ----------
 
-    def _render(self, html: str) -> str:
-        """页面渲染时注入：平台引导(PLATFORMS)、导航平台链接、平台标签配色"""
-        boot = _json.dumps(
+    def _render(self, template: str) -> str:
+        """页面渲染时注入：平台引导(PLATFORMS)、共用导航、平台标签配色"""
+        boot = json.dumps(
             [[n, _plat_display(n)] for n in _plat_names()], ensure_ascii=False)
-        nav = ''.join(f'<a href="/ui/{n}/">{_plat_display(n)}面板</a>'
-                      for n in _plat_names())
         css = '\n'.join(_plat_attr(n, 'tag_css') or '' for n in _plat_names())
-        return html.replace('__PLAT_BOOT__', boot) \
-                   .replace('__NAV_PLAT__', nav).replace('__PLAT_CSS__', css)
+        return _tpl.render(template, plat_boot=boot, nav=_tpl.nav_html(), plat_css=css)
 
     async def dashboard_page(self, request):
-        return web.Response(text=self._render(_DASHBOARD_HTML),
+        return web.Response(text=self._render('sd_dashboard.html'),
                             content_type='text/html', charset='utf-8')
 
     async def api_stats_body(self):
@@ -671,7 +668,7 @@ class SDHub:
         }
 
     async def events_page(self, request):
-        return web.Response(text=self._render(_EVENTS_HTML),
+        return web.Response(text=self._render('sd_events.html'),
                             content_type='text/html', charset='utf-8')
 
     async def dashboard_stats(self, request):
@@ -704,7 +701,7 @@ class SDHub:
         platform = request.match_info['platform']
         if not _plat_has(platform):
             return web.json_response({'error': 'unknown platform'}, status=404)
-        path = Path('./data') / platform / 'qrcode.png'
+        path = self.config.data_root / platform / 'qrcode.png'
         if not path.exists():
             return web.Response(status=404, text='no pending qrcode (未在扫码流程中)')
         return web.Response(body=path.read_bytes(), content_type='image/png',
@@ -740,560 +737,8 @@ def _escape_html_text(text: str, images: List[str]) -> str:
 
 
 def _dump_json(obj) -> str:
-    import json as _json
-    return _json.dumps(obj, ensure_ascii=False)
+    return json.dumps(obj, ensure_ascii=False)
 
 
 async def _sleep(sec: float):
-    import asyncio
     await asyncio.sleep(sec)
-
-
-_EVENTS_HTML = '''
-<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SwiftDedup · 信源面板</title>
-<style>
-:root{--bg:#0f1115;--panel:#171a21;--panel2:#1d2129;--border:#2a2f3a;--text:#d7dce4;--dim:#8b93a3;--accent:#4f8cff;--green:#3ad07a;--yellow:#e2b93b;--red:#ef5466;--cyan:#38c3c2}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font:17px/1.55 "Cascadia Code","Microsoft YaHei UI","Segoe UI",monospace,sans-serif;padding:14px 16px 40px}
-h1{font-size:26px;font-weight:600;letter-spacing:.5px;margin-bottom:2px}
-h1 .tstamp{color:var(--dim);font-weight:400}
-.row{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
-.panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px;overflow:hidden;margin-bottom:12px}
-.panel h2{font-size:16px;color:var(--dim);font-weight:600;letter-spacing:1px;margin-bottom:10px;text-transform:uppercase}
-table{width:100%;border-collapse:collapse;font-size:16px}
-td,th{padding:5px 8px;white-space:nowrap}
-#src td{white-space:normal}
-th{color:var(--dim);font-weight:500;text-align:left;border-bottom:1px solid var(--border);font-size:15px}
-td{border-bottom:1px solid #232833}
-tr:last-child td{border-bottom:none}
-tr:hover td{background:#20242e}
-.num{font-variant-numeric:tabular-nums}
-.fresh{color:var(--green)} .warn{color:var(--yellow)} .dim{color:var(--dim)} .stale{color:var(--red)}
-.small{font-size:14px;color:var(--dim);white-space:normal}
-.live-log{background:#0b0d11;border:1px solid var(--border);border-radius:8px;height:272px;overflow-y:auto;padding:8px 10px;font-size:16px;scrollbar-width:thin}
-.maxbox{max-height:272px;overflow-y:auto;scrollbar-width:thin}
-.ll{white-space:pre-wrap;word-break:break-all;padding:1px 0}
-.ll .t{color:#5d6675}
-.ll .k{color:var(--cyan);font-weight:600}
-.lv-INFO{color:var(--green)} .lv-DEBUG{color:#6a7383} .lv-WARNING{color:var(--yellow)} .lv-ERROR{color:var(--red)}
-.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:17px}
-.kv dt{color:var(--dim)} .kv dd{overflow:hidden;text-overflow:ellipsis}
-.event{display:flex;gap:10px;padding:6px 2px;border-bottom:1px dashed #232833;font-size:17px}
-.event:last-child{border:none}
-.e-time{color:var(--dim);flex:none;width:64px}
-.e-dot{flex:none;width:9px;height:9px;border-radius:50%;margin-top:6px}
-.pill{font-size:14px;padding:1px 8px;border-radius:10px;border:1px solid var(--border);color:var(--dim)}
-.pill.badge{background:#24343c;color:var(--cyan);border-color:#2e5d63}
-.ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
-.btn{background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 12px;font-size:15px;cursor:pointer}
-.btn:hover{border-color:var(--accent)}
-.btn.on{background:#2b4d8f;border-color:var(--accent);color:#e8f0ff;font-weight:600}
-input{background:#0b0d11;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 10px;font-size:15px;width:200px}
-.acct{margin-right:10px;color:var(--cyan)}
-.mute{color:var(--dim);font-size:14px}
-.topnav{display:flex;gap:22px;align-items:center;flex-wrap:wrap;background:#1f2833;border-bottom:2px solid #2a2f3a;padding:12px 20px;margin:-14px -16px 14px}
-.topnav b{color:#fff;font-size:20px;margin-right:10px;font-weight:600}
-.topnav a{color:#8ab;font-size:20px;text-decoration:none;opacity:.9}
-.topnav a:hover{opacity:1;text-decoration:underline}
-@media (max-width:760px){body{padding:10px}.topnav{gap:10px;padding:10px 12px}.topnav a{font-size:16px}.topnav b{font-size:16px}.live-log{height:260px}}
-</style></head><body>
-<header class="topnav"><b>信源面板</b>
- <a href="/ui/">门户</a><a href="/ui/login/">登录扫码</a><a href="/ui/sd/">信源管理</a>
- __NAV_PLAT__
- <a href="/ui/opener/">操作账号</a><a href="/ui/config/">配置</a></header>
-
-<h1>信源面板（判重 / 聚合） <span class="tstamp" id="tstamp">--:--:--</span></h1>
-<div style="margin-bottom:12px" id="hdr"></div>
-
-<div class="row">
-  <div class="panel">
-    <h2>总览</h2>
-    <dl class="kv" id="sys"></dl>
-  </div>
-  <div class="panel">
-    <h2>重要事件</h2>
-    <div id="events" class="maxbox"></div>
-  </div>
-</div>
-
-<div class="panel">
-  <h2>聚合账号（信源 / 聚合号发放）</h2>
-  <div class="maxbox"><table id="src"><thead><tr>
-    <th>信源号</th><th>名称</th><th>账号</th><th>近3日聚合号</th>
-  </tr></thead><tbody></tbody></table>
-  <div class="mute" style="margin-top:6px">账号列 = 昵称 + UID；聚合号列 = 当日跨平台聚合帖编号（发放数）。</div></div>
-</div>
-
-<div class="panel">
-  <h2>实时日志（聚合判重 SSE）</h2>
-  <div class="ctl">
-    <button class="btn on" id="pause">暂停滚动</button>
-    <button class="btn" data-lv="DEBUG">DEBUG</button>
-    <button class="btn on" data-lv="INFO">INFO</button>
-    <button class="btn on" data-lv="WARNING">WARN</button>
-    <button class="btn on" data-lv="ERROR">ERROR</button>
-    <input id="q" placeholder="搜索关键字…">
-    <span class="pill" id="preset">显示 0 / 总 0</span>
-  </div>
-  <div class="live-log" id="log"></div>
-  <div class="mute" style="margin-top:6px">来源：/ui/sd/events（dedup ledger 实时流，默认展示 INFO 及以上）；各平台自身日志见各自面板。</div>
-</div>
-
-<script>
-const PLATFORMS=__PLAT_BOOT__;
-const $ = s => document.querySelector(s);
-const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const fmtCN = ts => { if(ts==null) return "—"; const d = new Date(ts*1000);
-  return `${d.getMonth()+1}月${d.getDate()}日 ${d.toTimeString().slice(0,5)}`; };
-
-const KIND_CN = {dup:'重复', duplicate:'重复', canonical:'主帖', exact:'精确命中',
-  near_miss:'近失', unclaimed:'未关联', released:'放行', mode:'模式',
-  seed_done:'播种完成', fingerprint:'指纹', known:'已见过', empty_text:'无文字',
-  skipped_lottery:'抽奖跳过', skipped_empty_forward:'空转发跳过'};
-const REASON_CN = {exact:'精确', fuzzy:'模糊', lottery:'抽奖', window:'时间窗', sync_burst:'同步兜底'};
-const KIND_LV = {canonical:'INFO', dup:'INFO', exact:'INFO', near_miss:'WARNING',
-  unclaimed:'INFO', released:'INFO', mode:'INFO', seed_done:'INFO', fingerprint:'DEBUG'};
-const MODE_CN2 = {shadow:'影子(观察)', enforce:'执行(强制)'};
-const DOT = {mode:'var(--cyan)', seed_done:'var(--green)', released:'var(--green)',
-  unclaimed:'var(--red)', near_miss:'var(--yellow)'};
-
-// —— 级别过滤（默认 INFO 及以上） ——
-const LV_ORDER = ["DEBUG","INFO","WARNING","ERROR"];
-let lvOn = {DEBUG:false, INFO:true, WARNING:true, ERROR:true};
-document.querySelectorAll('[data-lv]').forEach(b => b.onclick = () => {
-  lvOn[b.dataset.lv] = !lvOn[b.dataset.lv];
-  b.classList.toggle('on', lvOn[b.dataset.lv]);
-  render(false);
-});
-$('#pause').onclick = e => { paused = !paused; e.target.classList.toggle('on', !paused); };
-$('#q').oninput = e => { q = e.target.value; render(false); };
-
-// —— SSE 日志缓冲（3s 轮替推送最近 20 条，按 id 去重合并） ——
-let buf = [], total = 0, q = "", paused = false;
-const seen = new Set();
-const evId = ev => [ev.time, ev.kind || ev.lv, ev.platform, ev.pid, ev.uid, ev.sid,
-  ev.dup_of ? ev.dup_of.pid : '', ev.msg || ''].join('|');
-function pushEvent(ev){
-  if (ev.ev) ev = ev.ev;
-  const id = evId(ev);
-  if (seen.has(id)) return;
-  seen.add(id);
-  buf.push(ev); total++;
-  if (buf.length > 600){ const drop = buf.shift(); seen.delete(evId(drop)); }
-  if (!paused) render();
-}
-function line(ev){
-  const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
-  const t = ev.time ? new Date(ev.time*1000).toTimeString().slice(0,8) : (ev.t || '');
-  if (ev.msg !== undefined && ev.kind === undefined)
-    return `<div class="ll"><span class="t">${esc(t)}</span> | <span class="lv-${esc(lv)}">${(lv+"      ").slice(0,7)}</span> ${esc(ev.msg)}</div>`;
-  const parts = [];
-  if (ev.platform) parts.push(esc(ev.platform));
-  if (ev.pid) parts.push('pid=' + esc(ev.pid));
-  if (ev.uid != null) parts.push('user=' + esc(nickOf(ev.platform, ev.uid) || ev.uid));
-  if (ev.sid != null) parts.push('sid=' + esc(ev.sid));
-  if (ev.score != null) parts.push(Math.round(ev.score*100) + '%');
-  if (ev.mode) parts.push('模式 ' + esc(MODE_CN2[ev.mode] || ev.mode));
-  if (ev.reason) parts.push(esc(REASON_CN[ev.reason] || ev.reason));
-  if (ev.counts) parts.push(Object.entries(ev.counts).map(([k,v])=>esc(k)+'×'+v).join(' '));
-  if (ev.dup_of) parts.push('→ ' + esc(ev.dup_of.platform || '') + ':' + esc(ev.dup_of.pid || ''));
-  const kc = `<span class="k">${esc(KIND_CN[ev.kind] || ev.kind || '·')}</span>`;
-  return `<div class="ll"><span class="t">${esc(t)}</span> | <span class="lv-${esc(lv)}">${(lv+"      ").slice(0,7)}</span> ${kc} ${esc(parts.join('  '))}</div>`;
-}
-function render(stick = true){
-  const k = (q || "").toLowerCase();
-  const rows = buf.filter(ev => {
-    const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
-    if (!lvOn[lv]) return false;
-    if (!k) return true;
-    const txt = (ev.msg || '') + ' ' + (ev.pid || '') + ' ' + (ev.platform || '') + ' '
-    + (ev.text || '') + ' ' + (KIND_CN[ev.kind] || '');
-    return txt.toLowerCase().includes(k);
-  }).slice(-300);
-  $('#log').innerHTML = rows.slice().reverse().map(line).join('');
-  const el = $('#log');
-  if (stick) el.scrollTop = 0;
-  $('#preset').textContent = `显示 ${el.childElementCount} / 总 ${total}`;
-}
-const es = new EventSource('/ui/sd/events');
-es.onopen  = () => $('#preset').classList.add('badge');
-es.onerror = () => $('#preset').classList.remove('badge');
-es.onmessage = e => {
-  try{ (JSON.parse(e.data).events || []).forEach(pushEvent); }catch(_){}
-};
-
-// —— 轮询 /ui/sd/stats：总览 + 重要事件 + 聚合账号 ——
-let pollMs = 3000, pollTimer = null, nick = {};
-const nickOf = (p, u) => ((nick[p] || {})[String(u)]) || '';
-function pollBtns(){
-  return [1000,3000,5000,10000,0].map(ms =>
-    '<span class="btn ' + (pollMs === ms ? 'on' : '') + '" data-ms="' + ms + '">' +
-    (ms ? (ms/1000) + 's' : '暂停') + '</span>').join('');
-}
-function setPoll(ms){
-  pollMs = ms;
-  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
-  if (ms) pollTimer = setInterval(poll, ms);
-  $('#hdr').innerHTML = '<span class="pill">刷新</span> ' + pollBtns();
-  document.querySelectorAll('#hdr [data-ms]').forEach(x =>
-    x.classList.toggle('on', Number(x.dataset.ms) === pollMs));
-}
-$('#hdr').addEventListener('click', e => {
-  const b = e.target.closest('[data-ms]');
-  if (b) setPoll(Number(b.dataset.ms));
-});
-function setHTML(el, html){ if (el.__h !== html){ el.__h = html; el.innerHTML = html; } }
-
-async function poll(){
-  try{
-    const d = await (await fetch('/ui/sd/stats')).json();
-    const eng = d.engine || {};
-    $('#tstamp').textContent = new Date().toTimeString().slice(0,8);
-    // —— 总览 ——
-    const today = new Date();
-    const ymd = today.getFullYear() + String(today.getMonth()+1).padStart(2,'0') +
-                String(today.getDate()).padStart(2,'0');
-    const issued = (d.sources || []).reduce((acc, s) => {
-      const c = s.counters || {};
-      return acc + Object.entries(c).reduce((a, [k, v]) => a + (k === ymd ? v : 0), 0);
-    }, 0);
-    const linked = (d.sources || []).reduce((acc, s) => {
-      const a = s.accounts || {};
-      return acc + PLATFORMS.reduce((m, [p]) => m + ((a[p] || []).length || 0), 0);
-    }, 0);
-    const un = d.unclaimed || {};
-    const seed = d.seed || {};
-    const seedTxt = seed.done ? '<span class="fresh">完成</span>' :
-      PLATFORMS.map(([p, label]) => esc(label) + ' ' + ((seed.counts||{})[p] || 0)).join(' / ');
-    setHTML($('#sys'),
-      `<dt>模糊阈值 / 时间窗</dt><dd>${eng.fuzzy_threshold == null ? '—' : eng.fuzzy_threshold} / ${eng.window_hours == null ? '—' : eng.window_hours}h</dd>`+
-      `<dt>播种</dt><dd>${seedTxt}</dd>`+
-      `<dt>信源 / 已关联账号</dt><dd>${(d.sources || []).length} / ${linked}</dd>`+
-      `<dt>待认领（捕捉未关联）</dt><dd class="${PLATFORMS.some(([p]) => ((un[p]||[]).length) > 0) ? 'warn' : 'dim'}">${PLATFORMS.map(([p, label]) => esc(label) + ' ' + ((un[p]||[]).length)).join(' · ')}</dd>`+
-      `<dt>今日聚合号发放</dt><dd class="${issued ? 'fresh' : 'dim'}">${issued}</dd>`);
-    // —— 重要事件 ——
-    const imp = (d.recent_log || []).filter(ev => {
-      const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
-      return ['mode','seed_done','unclaimed','released','near_miss'].includes(ev.kind) ||
-             lv === 'WARNING' || lv === 'ERROR';
-    }).slice(0, 12);
-    setHTML($('#events'), imp.map(ev => {
-      const t = ev.time ? new Date(ev.time*1000).toTimeString().slice(0,5) : '';
-      const txt = ev.msg !== undefined && ev.kind === undefined
-        ? esc(ev.msg)
-        : esc((KIND_CN[ev.kind] || ev.kind || '·') +
-            (ev.platform ? ' · ' + ev.platform : '') +
-            (ev.pid ? ' · ' + ev.pid : '') +
-            (ev.sid != null ? ' · sid=' + ev.sid : '') +
-            (ev.mode ? ' → ' + (MODE_CN2[ev.mode] || ev.mode) : '') +
-            (ev.counts ? ' · ' + Object.entries(ev.counts).map(([k,v])=>k+'×'+v).join(' ') : ''));
-      return `<div class="event"><span class="e-time">${esc(t)}</span>` +
-        `<span class="e-dot" style="background:${DOT[ev.kind] || 'var(--accent)'}"></span>` +
-        `<span>${txt}</span></div>`;
-    }).join(''));
-    // —— 聚合账号表 ——
-    const nickName = (plat, uid) => ((nick[plat] || {})[String(uid)]) || '';
-    setHTML($('#src tbody'), (d.sources || []).map(s => {
-      const a = s.accounts || {};
-      const acc = PLATFORMS.map(([p]) => {
-        const us = (a[p] || []);
-        return us.length
-          ? us.map(uid => `<span class="acct">${esc(nickName(p, uid))} <span class="dim">${esc(uid)}</span></span>`).join('')
-          : '<span class="dim">—</span>';
-      }).join(' ');
-      const cnt = Object.entries(s.counters || {}).sort((x, y) => y[0].localeCompare(x[0]))
-        .slice(0, 3).map(([k, v]) =>
-          `${esc(String(k).slice(6,8).replace(/^0/, ''))}日 ${v}`).join(' · ') || '—';
-      return `<tr><td class="num">${esc(s.sid3 || s.sid)}</td><td>${esc(s.name || '')}</td>` +
-             `<td>${acc}</td><td class="num">${cnt}</td></tr>`;
-    }).join('') || '<tr><td colspan="4" class="dim">尚无信源</td></tr>');
-  }catch(e){
-    $('#tstamp').textContent = '⚠️ 拉取失败';
-  }
-}
-fetch('/api/sd/nicknames').then(r => r.json()).then(d => { nick = d; poll(); }).catch(poll);
-setPoll(3000);
-</script>
-</body></html>
-'''
-
-_DASHBOARD_HTML = '''<!DOCTYPE html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SwiftDedup · 信源管理</title>
-<style>
- body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#1e2430;font-size:20px}
- input,select,button,textarea{font-size:20px}
- header{background:#1f2833;color:#fff;padding:12px 20px;display:flex;gap:20px;align-items:center}
- header a{color:#8ab;color:inherit;text-decoration:none;opacity:.85}
- header a:hover{opacity:1}
- main{max-width:1100px;margin:20px auto;padding:0 16px}
- .card{background:#fff;border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.08);padding:16px;margin-bottom:16px}
- h2{margin:0 0 10px;font-size:20px}
- table{width:100%;border-collapse:collapse;font-size:17px}
- td,th{padding:6px 8px;border-bottom:1px solid #eef0f3;text-align:left;vertical-align:top}
- .tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:16px;margin-right:4px}
- __PLAT_CSS__
- .tag.canonical{background:#e6ffe6;color:#282}.tag.exact{background:#fff0e0;color:#a52}
- .tag.near_miss{background:#f0f0f0;color:#888}
- .pill{display:inline-block;padding:2px 10px;border-radius:12px;background:#eef;color:#335;font-size:16px}
- input{padding:4px 8px;border:1px solid #ccd;border-radius:6px;margin-right:4px}
- button{padding:5px 12px;border:0;border-radius:6px;background:#356;color:#fff;cursor:pointer}
- button.warn{background:#a44}.btn-min{background:#889}
- .mute{color:#889;font-size:16px}
- .log td{font-family:Consolas,monospace;font-size:16px}
- .wl-row{display:flex;gap:8px;align-items:center;padding:4px 6px;border-bottom:1px solid #eef0f3;flex-wrap:wrap}
- .wl-u{font-family:Consolas,monospace;font-size:18px;min-width:150px}
- .wl-n{font-size:19px}
- .nk-wrap{display:grid;grid-template-columns:1fr 1fr;gap:14px}
- .nk-col h3{margin:0 0 8px;font-size:17px}
- .nk-row{display:flex;gap:8px;align-items:center;padding:4px 6px;border-bottom:1px solid #eef0f3;flex-wrap:wrap}
- .nk-row.cross{background:#e8f4ff}
- .nk-u{font-family:Consolas,monospace;font-size:15px;color:#667;min-width:136px}
- .nk-n{font-size:16px}
- @media (max-width:900px){.nk-wrap{grid-template-columns:1fr}}
-</style></head><body>
-<header><b>信源管理</b><a href="/ui/">门户</a><a href="/ui/login/">登录扫码</a><a href="/ui/sd/">信源管理</a><a href="/ui/events/">信源面板</a>__NAV_PLAT__<a href="/ui/opener/">操作账号</a><a href="/ui/config/">配置</a></header>
- 
-<main>
- <div class="card"><h2>信源管理</h2><div id="sources"></div>
-  <div class="mute">新信源：号(可选) + 名称 → 新建；关联/解除在各行内进行；号不回收。</div>
-  <form id="new-src" style="margin-top:8px">
-    <input id="ns-id" placeholder="信源号(留空自动)"><input id="ns-name" placeholder="信源名">
-    <button type="submit">新建信源</button></form>
-  <div class="mute" style="margin-top:6px">信源=判重池；下面的“抓取名单”决定这些账号是否真的被监控。</div></div>
- <div class="card"><h2>抓取名单（平台 watchlist）</h2><div id="watchlist"></div>
-  <form id="add-wl" style="margin-top:8px">
-    <select id="wl-plat"></select>
-    <input id="wl-uid" placeholder="账号 uid（数字）">
-    <input id="wl-name" placeholder="昵称（可选）">
-    <select id="wl-link"><option value="0">未关联</option></select>
-    <button type="submit">加入抓取</button></form>
-  <div class="mute">只有名单内的账号才会被监控/落盘；名单可在 sources.yaml 之外随时增删。
-   部分平台还需该账号在浏览器的“关注”列表中。</div></div>
- <div class="card"><h2>待认领账号</h2><div id="unclaimed"></div></div>
- <div class="card"><h2>昵称管理（跨平台）</h2><div id="nicks"></div>
-  <button id="nicks-refresh" class="btn-min">刷新昵称</button>
-  <div class="mute" style="margin-top:6px">同一昵称同时出现在两个平台时标注「同名跨平台」；改名写入对应平台 watchlist.json 的 nicknames（随时热载）。改名留空=删除缓存。</div></div>
- <div class="card"><h2>判重日志（近失段一并记录）</h2>
-  <div style="max-height:320px;overflow-y:auto;border:1px solid #dfe3ea;border-radius:8px">
-  <table class="log" id="log"><thead><tr><th>时间</th><th>决定</th><th>平台 · 账号</th><th>动态id</th><th>详情</th></tr></thead>
-  <tbody></tbody></table></div>
-  <button id="more-log" class="btn-min">加载更多</button>
-</div>
-</main>
-<script>
-const PLATFORMS=__PLAT_BOOT__;
-const PLAT_CN=Object.fromEntries(PLATFORMS);
-const PLAT_OPTS=PLATFORMS.map(([v,n])=>'<option value="'+v+'">'+n+'</option>').join('');
-if(document.getElementById('wl-plat')) document.getElementById('wl-plat').innerHTML = PLAT_OPTS;
-function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-const KIND_CN_EV = {duplicate:'重复', canonical:'主帖', exact:'精确命中', near_miss:'近失',
-  unclaimed:'未关联', released:'放行', mode:'模式', seed_done:'播种完成',
-  fingerprint:'指纹', skipped_lottery:'抽奖跳过', empty_text:'无文字', known:'已见过',
-  skipped_empty_forward:'空转发跳过'};
-const MOODE_UNUSED = 0;
-function platOf(p){ return PLAT_CN[p] || p; }
-function cntFmt(c){
-  const ks = Object.keys(c).sort((a,b)=>b.localeCompare(a)).slice(0,3);
-  return ks.map(k=>k.slice(4,6).replace(/^0/,'') + '月' + k.slice(6,8).replace(/^0/,'') + '日 ' + c[k]).join(' · ') || '—';
-}
-function modeOf(m){ return m; }
-let logOffset = 0;
-const NICKD = {};   // 平台 → {uid: 昵称}
-const nickOf = (p, u) => ((NICKD[p] || {})[String(u)]) || '';
-async function api(p, opt){const r=await fetch(p,opt);return r.json();}
-async function refresh(){
-  const s = await api('/ui/sd/stats');
-  SIDS = (s.sources || []).map(x =>
-    ({sid: x.sid, sid3: x.sid3, name: x.name}));  SRCNAMES = {};
-  SIDS.forEach(x => SRCNAMES[x.sid] = x.name);
-  loadWatchlist();
-  document.getElementById('sources').innerHTML = s.sources.map(x=>{
-    const accts = Object.entries(x.accounts||{}).map(([p,us])=>
-      `<span class="tag ${p}">${platOf(p)}</span>`+us.map(u=>
-        `<span class="tag ${p}">${esc(nickOf(p,u) || u)}</span><button class="btn-min" onclick="unlink('${x.sid}','${p}','${u}',this)">×</button>`).join('')
-    ).join(' ');
-    return `<div style="margin:6px 0"><b>${x.sid3||x.sid}</b> ${x.name}
-      <span class="mute">近3日发放：${cntFmt(x.counters||{})}</span><br>${accts}
-      <button class="btn-min" onclick="srcRename(${x.sid})">改名</button>
-      <label class="mute" style="margin-left:6px;cursor:pointer">去重
-      <input type="checkbox" ${x.dedup !== false ? 'checked' : ''} onchange="srcDedup(${x.sid},this.checked)"></label>
-      <button class="btn-min warn" onclick="srcDel(${x.sid},this)">删除</button>
-      <form style="display:inline;margin-left:6px" onsubmit="return linkIn(${x.sid})">
-      <select id="lkg-${x.sid}">${PLAT_OPTS}</select>
-      <input id="lk-${x.sid}" placeholder="账号 UID" style="width:170px">
-      <button class="btn-min">关联</button></form></div>`}).join('')
-    || '<div class="mute">尚未定义任何信源 — 到 sources.yaml 手动填写或下方新建</div>';
-  document.getElementById('unclaimed').innerHTML =
-    Object.entries(s.unclaimed||{}).map(([p,us])=> us.map(u=>
-      `<span class="tag ${p}">${platOf(p)}：${esc(nickOf(p, u.uid||u) || u.uid||u)}<span class="dim">${esc(u.uid||u)}</span></span>`).join(' ')).join('<br>')
-    || '<span class="mute">无</span>';
-}
-let SIDS = [];
-function sidOpts(cur){
-  const c = Number(cur) || 0;
-  return '<option value="0"' + (c ? '' : ' selected') + '>未关联</option>'
-    + SIDS.map(s => '<option value="' + s.sid + '"' + (c === s.sid ? ' selected' : '') + '>'
-      + esc(s.sid3 || s.sid) + ' ' + esc(s.name || '') + '</option>').join('');
-}
-async function loadWatchlist(){
-  let d = {};
-  PLATFORMS.forEach(([p]) => d[p] = []);
-  try { d = await api('/api/sd/watchlist'); } catch(e) {}
-  document.getElementById('wl-link').innerHTML = sidOpts(0);
-  const row = (p, x) => '<div class="wl-row">'
-    + '<span class="tag ' + p + '">' + platOf(p) + '</span>'
-    + '<span class="wl-u">' + esc(x.uid) + '</span>'
-    + '<span class="wl-n" id="wn-' + p + '-' + x.uid + '">' + esc(x.name || '(无昵称)') + '</span>'
-    + `<button class="btn-min" onclick="wlNick('${p}','${x.uid}')">改昵称</button>`
-    + `<select onchange="linkAcc('${p}','${x.uid}', this.value)">${sidOpts(x.sid)}</select>`
-    + `<button class="btn-min" onclick="wlDel('${p}','${x.uid}',this)">×</button></div>`
-  const render = (p, arr) => (arr || []).length
-    ? arr.map(x => row(p, x)).join('')
-    : '<div class="mute">（空）</div>';
-  document.getElementById('watchlist').innerHTML = PLATFORMS.map(([p, label], i) =>
-    '<div' + (i ? ' style="margin-top:10px"' : '') + '><b>' + esc(label) + '</b></div>'
-    + render(p, d[p])).join('');
-}
-async function wlNick(p, uid){
-  const cur = document.getElementById('wn-' + p + '-' + uid).textContent;
-  const name = prompt('新昵称（留空=清除）', cur === '(无昵称)' ? '' : cur);
-  if (name === null) return;
-  await api('/api/sd/nickname', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({platform:p, uid:uid, name:name.trim()})});
-  loadWatchlist(); loadNicks();
-}
-async function linkAcc(p, uid, sidV){
-  await api('/api/sd/link', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({platform:p, uid:uid, sid:Number(sidV) || 0})});
-  loadWatchlist(); refresh();
-}
-async function wlDel(p, uid, btn){
-  armDel(btn, async () => {
-    await fetch(`/api/sd/watchlist/${p}/${uid}`, {method:'DELETE'});
-    loadWatchlist();
-  });
-}
-document.getElementById('add-wl').onsubmit = async function(e){
-  e.preventDefault();
-  const p = document.getElementById('wl-plat').value;
-  const uid = document.getElementById('wl-uid').value.trim();
-  const name = document.getElementById('wl-name').value.trim();
-  const sid = Number(document.getElementById('wl-link').value) || 0;
-  if(!uid) return;
-  const r = await fetch('/api/sd/watchlist', {method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({platform:p, user_id:uid, name: name || undefined})});
-  const d = await r.json().catch(()=>({}));
-  if(d.error){ alert(d.error); return; }
-  document.getElementById('wl-uid').value = '';
-  document.getElementById('wl-name').value = '';
-  if(sid) await linkAcc(p, uid, String(sid));
-  loadWatchlist();
-};
-async function linkIn(sid){
-  const p = document.getElementById('lkg-'+sid).value;
-  const uid = document.getElementById('lk-'+sid).value.trim();
-  if(!uid) return false;
-  await api('/api/sd/link', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({platform:p, uid:uid, sid:sid})});
-  document.getElementById('lk-'+sid).value = '';
-  refresh(); loadWatchlist(); return false;
-}
-let SRCNAMES = {};
-async function srcRename(sid){
-  const name = prompt('信源新名称', SRCNAMES[sid] || '');
-  if (name === null) return;
-  await api('/api/sd/source/'+sid, {method:'PATCH', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({name: name.trim()})});
-  refresh();
-}
-function armDel(btn, fn){
-  if (btn.dataset.armed === '1'){ fn(); return; }
-  btn.dataset.armed = '1';
-  btn.dataset.label = btn.textContent;
-  btn.textContent = '确定删除？';
-  btn.classList.add('warn');
-  setTimeout(() => {
-    if (btn.isConnected && btn.dataset.armed === '1'){
-      btn.textContent = btn.dataset.label;
-      btn.classList.remove('warn');
-      delete btn.dataset.armed;
-    }
-  }, 3000);
-}
-async function srcDel(sid, btn){
-  armDel(btn, async () => {
-    await api('/api/sd/source/'+sid, {method:'DELETE'});
-    refresh(); loadWatchlist();
-  });
-}
-async function srcDedup(sid, on){
-  const r = await api('/api/sd/source/'+sid, {method:'PATCH',
-    headers:{'Content-Type':'application/json'}, body: JSON.stringify({dedup: !!on})});
-  if (r && r.error) alert('切换失败: ' + r.error);
-}
-async function unlink(sid, p, u, btn){
-  armDel(btn, async () => {
-    await fetch(`/api/sd/source/${sid}/account/${p}/${u}`, {method:'DELETE'});
-    refresh();
-  });
-}
-document.getElementById('new-src').onsubmit = async function(e){
-  e.preventDefault();
-  const id = document.getElementById('ns-id').value.trim();
-  const name = document.getElementById('ns-name').value.trim();
-  await api('/api/sd/source',{method:'POST',headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({id: id||null, name})});
-  refresh();
-};
-async function loadNicks(){
-  const d = await api('/api/sd/nicknames');
-  Object.keys(d).filter(k => k !== 'cross').forEach(p => NICKD[p] = d[p]);
-  const crossNames = new Set();
-  Object.values(d.cross||{}).forEach(c=>crossNames.add(c.name));
-  const mk = (plat, title) => {
-    const entries = Object.entries(d[plat]||{}).sort((a,b)=>a[1].localeCompare(b[1],'zh'));
-    return '<div><h3>'+title+'</h3>' + entries.map(([uid,name])=>{
-      const cross = crossNames.has(name);
-      return '<div class="nk-row'+(cross?' cross':'')+'">'
-        + '<span class="nk-u">'+uid+'</span><span class="nk-n">'+esc(name)+'</span>'
-        + (cross?'<span class="tag near_miss">同名跨平台</span>':'')
-        + `<button class="btn-min" onclick="editNick('${plat}','${uid}',this)">改名</button></div>`;
-    }).join('') + '</div>';
-  };
-  document.getElementById('nicks').innerHTML =
-    '<div class="nk-wrap">'+PLATFORMS.map(([p, label])=>mk(p, label+'昵称')).join('')+'</div>';
-}
-function editNick(plat, uid, btn){
-  const cur = btn.closest('.nk-row').querySelector('.nk-n').textContent;
-  const name = prompt('新昵称（留空=删除该缓存）', cur);
-  if (name === null) return;
-  api('/api/sd/nickname',{method:'POST',headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({platform:plat, uid:uid, name:name.trim()})}).then(loadNicks);
-}
-document.getElementById('nicks-refresh').onclick = loadNicks;
-loadNicks();
-
-async function loadLog(){
-  const d = await api('/api/sd/log/dedup?limit='+(60+logOffset));
-  const rows = d.events.slice().reverse().map(ev=>{
-    const who = ev.platform ? `${platOf(ev.platform)} <span class="dim">${esc(nickOf(ev.platform, ev.uid) || ev.uid || '')}</span>` : '';
-    const what = ev.dup_of ? `→ ${platOf(ev.dup_of.platform)}:${ev.dup_of.pid} (${esc(ev.aid||ev.dup_of.aid||'原帖无聚合号')})` : (ev.aid?`聚合号 ${esc(ev.aid)}`:'');
-    const txt = ev.text ? `<div class="mute" style="white-space:normal">“${esc(ev.text)}”</div>` : '';
-    return `<tr><td>${new Date((ev.time||0)*1000).toLocaleString()}</td><td>${KIND_CN_EV[ev.kind]||ev.kind||''}${ev.score?(' '+(ev.score*100|0)+'%'):''}</td>
-      <td>${who}</td><td>${ev.pid||''}</td><td>${what}${txt}</td></tr>`}).join('');
-  document.querySelector('#log tbody').innerHTML = rows;
-  const logBox = document.querySelector('#log').parentElement;
-  logBox.scrollTop = logBox.scrollHeight;
-}
-document.getElementById('more-log').onclick = function(){
-  logOffset += 200; loadLog();
-};
-refresh(); loadLog();
-setInterval(refresh, 5000);
-</script></body></html>
-'''

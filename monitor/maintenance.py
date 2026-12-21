@@ -1,126 +1,132 @@
 # -*- coding: utf-8 -*-
 
-"""每日维护 — 窗口内随机时刻重启浏览器（只重启浏览器进程，爬虫进程不动）
+"""每日维护 — 随机时刻整浏览器重启（只重启浏览器进程，爬虫进程不动）
 
-多平台共用的每日维护调度，现在收编到 hub：
-- 摇号计划（精确到秒，避开整点/半点前后 guard 分钟）持久化到
-  data/restart_schedule.json，跨天自动重摇，全浏览器共用一份；
-- 重启前置条件改为全平台投票：每个平台 backend.prepare_restart() 都为 True
-  （无待处理新动态信号）才执行；窗口快结束时等不到一致则放弃当日重启；
-- 重启执行后逐平台 ack_restart / relogin 重新登录恢复监控页；
-- 计划同时回写到各平台 backend 的 _restart_* 展示字段，网页面板照常显示。
+触发规则（2026-10-29 起，替代旧的固定窗口摇号）：
+- 距离上次浏览器启动 ≥ min_uptime_hours（默认 4 小时）；
+- 当前时间不在整点或半点前后 guard_minutes（默认 10 分钟）内；
+- 全平台投票通过（各平台 prepare_restart() 均 True，无待处理新动态信号）；
+- 满足后关闭浏览器，随机等 restart_delay_min~restart_delay_max 分钟再拉起
+  （默认 2~5 分钟）；
+- 各平台页随后由 ack_restart 重新登录恢复监控页。
 
-各平台的维护配置不再读平台小节，统一在 config.yaml 的 maintenance 节。
+config.yaml 的 maintenance.browser_restart 节（三项均可在网页 /ui/ 配置页热改）：
+    enabled: true
+    min_uptime_hours: 4      # 距上次启动的最短间隔（小时）
+    guard_minutes: 10        # 整点/半点的保护半径（分钟）
+    restart_delay_min: 2     # 关闭后随机等待下限（分钟）
+    restart_delay_max: 5     # 关闭后随机等待上限（分钟）
+
+旧的「固定窗口摇号 + restart_schedule.json」机制已移除。
 """
 
-import json
+import asyncio
 import random
-from pathlib import Path
+import time
 from datetime import datetime
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Dict
 
 from loguru import logger
 
 
 class MaintenanceScheduler:
-    """摇号 + 到点判定 + 全平台一致的准备投票"""
+    """uptime 判定 + 避开整/半点 + 全平台投票 → 关浏览器 → 随机延迟后拉起
 
-    def __init__(self, config, backends: Dict[str, "BrowserManager"], hub_browser):
+    三个关键参数（重启间隔小时数 / 整半点护栏分钟 / 关停后重启等待区间）
+    都支持**网页热改**：每轮 tick 前重读 config.yaml，保存即生效，无需重启进程。
+    """
+
+    def __init__(self, config, backends: Dict["str", "BrowserManager"], hub_browser):
         self.config = config
         self.backends = backends            # platform -> BrowserManager（各平台已适配版）
         self.hub = hub_browser              # HubBrowser：唯一持有 playwright/context
-        self._schedule_file = Path("./data/restart_schedule.json")
-        br = (config.maintenance or {}).get('browser_restart', {}) or {}
-        self._enabled = bool(br.get('enabled', False))
-        self._window_start = int(br.get('window_start', 5))
-        self._window_end = int(br.get('window_end', 7))
-        self._guard_minutes = int(br.get('guard_minutes', 5))
-        self._date = ""
-        self._today: Optional[datetime] = None
-        self._done = False
-        # 展示字段回写
+        self._load_params()
+        # 维护进行中标志：关闭→等待→拉起期间 tick 不重复进入
+        self._in_progress = False
+        # 展示字段回写（面板照常可读）
         for b in self.backends.values():
             b._restart_enabled = self._enabled
+            b._restart_today = None
 
-    # ---------- 摇号 ----------
+    def _load_params(self):
+        """从 config.yaml 读三个可热改参数（带默认值）"""
+        br = (self.config.maintenance or {}).get('browser_restart', {}) or {}
+        self._enabled = bool(br.get('enabled', False))
+        self._min_uptime_hours = float(br.get('min_uptime_hours', 4))
+        self._guard_minutes = int(br.get('guard_minutes', 10))
+        self._delay_min = float(br.get('restart_delay_min', 2))
+        self._delay_max = float(br.get('restart_delay_max', 5))
+        # 区间反向时纠正，避免 uniform 抛错
+        if self._delay_min > self._delay_max:
+            self._delay_min, self._delay_max = self._delay_max, self._delay_min
 
-    def _valid_minute(self, minute: int) -> bool:
-        """离整点/半点前后 guard 分钟之外的分钟才可作为重启时刻"""
-        g = self._guard_minutes
-        return not (minute <= g or minute >= 60 - g or abs(minute - 30) <= g)
+    def _refresh(self):
+        """热重载：网页保存配置后下一轮 tick 立即生效。
 
-    def _roll_target(self):
-        """在 [window_start, window_end) 内摇一个合法时刻；候选全已过点则当天跳过"""
-        now = datetime.now()
-        candidates = []
-        for hour in range(self._window_start, self._window_end):
-            for minute in range(60):
-                if self._valid_minute(minute):
-                    t = now.replace(hour=hour, minute=minute,
-                                    second=random.randint(0, 59), microsecond=0)
-                    if t > now:
-                        candidates.append(t)
-        return random.choice(candidates) if candidates else None
-
-    def _save(self):
+        只在「没有维护在执行」时重读，避免关停等待期间参数被改导致
+        _do_start 用错值；同时避免每 20s 都真读盘的浪费——用文件 mtime 判断。
+        """
         try:
-            self._schedule_file.parent.mkdir(parents=True, exist_ok=True)
-            self._schedule_file.write_text(
-                json.dumps({
-                    "date": self._date,
-                    "target": self._today.isoformat() if self._today else None,
-                    "done": self._done,
-                }, ensure_ascii=False), encoding="utf-8")
+            p = getattr(self.config, 'config_path', None)
+            if p is None:
+                return
+            st = Path(p).stat()
+            mtime = st.st_mtime
+            if getattr(self, '_cfg_mtime', None) == mtime:
+                return
+            self._cfg_mtime = mtime
+            self.config.reload()
+            old = (self._min_uptime_hours, self._guard_minutes,
+                   self._delay_min, self._delay_max, self._enabled)
+            self._load_params()
+            new = (self._min_uptime_hours, self._guard_minutes,
+                   self._delay_min, self._delay_max, self._enabled)
+            if old != new:
+                logger.info(f"🗓 维护参数已热更新: uptime≥{self._min_uptime_hours:g}h, "
+                            f"护栏±{self._guard_minutes}min, "
+                            f"关停 {self._delay_min:g}~{self._delay_max:g}min")
+                for b in self.backends.values():
+                    b._restart_enabled = self._enabled
         except Exception as e:
-            logger.debug(f"维护计划落盘失败: {e}")
+            logger.debug(f"[维护] 参数热重载失败（沿用上次值）: {e}")
 
-    def _load_or_roll(self, today: str):
-        """跨天（或文件损坏/缺失）时重新摇号并落盘"""
-        target = self._roll_target()
-        self._date = today
-        self._today = target
-        self._done = target is None   # 无合法时刻=当天跳过
-        self._save()
-        if target:
-            logger.info(f"🗓 今日浏览器维护已摇号: {target.strftime('%H:%M:%S')}")
-        else:
-            logger.info("🗓 今日维护窗口内无可用时刻（或启动时已过），当天跳过")
-        self._publish()
+    # ---------- 到点判定 ----------
 
-    def _publish(self):
-        """把计划回写到各平台 backend 的展示字段（dashboards 直接可读）"""
-        iso = self._today.isoformat() if self._today else None
-        for b in self.backends.values():
-            b._restart_today = iso
+    def _near_round_time(self, now: datetime) -> bool:
+        """当前是否落在整点/半点前后 guard 分钟内（秒级精度）"""
+        m = now.minute + now.second / 60.0
+        g = self._guard_minutes
+        # 整点：23:55~00:05 视作贴近 00:00，所以 minute < g 或 minute >= 60-g
+        if now.minute < g or now.minute >= 60 - g:
+            return True
+        # 半点：|minute - 30| <= g
+        if abs(m - 30) <= g:
+            return True
+        return False
+
+    def _uptime_ok(self) -> bool:
+        """距浏览器上次启动是否已满 min_uptime_hours"""
+        started = getattr(self.hub, "started_at", None)
+        if not started:
+            return True   # 拿不到启动时间不拦（保守放行；正常路径 hub.start 一定有）
+        return (time.time() - started) / 3600 >= self._min_uptime_hours
 
     # ---------- 对外入口 ----------
 
     async def tick(self) -> bool:
-        """扫描循环每轮调用；到点且全平台都安全时执行一次整体重启。
+        """主循环每 20s 调一次；满足条件且全平台安全时执行一次重启。
 
         返回 True 表示发生了重启。
         """
-        if not self._enabled:
+        # 网页改了配置 → 这里即时感知（维护执行中不重载，避免用到半途参数）
+        if not self._in_progress:
+            self._refresh()
+        if not self._enabled or self._in_progress:
             return False
-        today = datetime.now().strftime("%Y-%m-%d")
-        if self._date != today:
-            # 先沿用文件里的计划；跨天或缺失才重新摇号
-            if self._schedule_file.exists():
-                try:
-                    data = json.loads(self._schedule_file.read_text(encoding="utf-8"))
-                    if data.get("date") == today:
-                        self._date = today
-                        t = data.get("target")
-                        self._today = datetime.fromisoformat(t) if t else None
-                        self._done = bool(data.get("done"))
-                        self._publish()
-                except Exception:
-                    pass
-            if self._date != today:
-                self._load_or_roll(today)
-        if self._done or self._today is None:
+        if not self._uptime_ok():
             return False
-        if datetime.now() < self._today:
+        if self._near_round_time(datetime.now()):
             return False
 
         # 全平台投票：任一平台有未处理信号 → 顺延到下一轮 tick
@@ -137,36 +143,44 @@ class MaintenanceScheduler:
                          + ", ".join(f"{n}={'✓' if ok else '✗'}" for n, ok in ready.items()))
             return False
 
-        # 窗口尾保护：目标时刻已过 30 分钟仍无法达成一致则放弃当日（防止深夜反复重试）
-        graced = (datetime.now() - self._today).total_seconds()
-        if graced > 30 * 60:
-            logger.warning(f"🗓 维护时刻已过 {graced / 60:.0f} 分钟仍未达成一致，跳过今日维护")
-            self._done = True
-            self._save()
-            self._publish()
-            return False
-
-        logger.info(f"🔄 每日维护：到达摇号时刻 {self._today.strftime('%H:%M:%S')}，"
-                    "仅重启浏览器进程（爬虫进程不重启）")
+        self._in_progress = True
+        delay_min = random.uniform(self._delay_min, self._delay_max)
+        started = getattr(self.hub, "started_at", 0)
+        uptime_h = (time.time() - started) / 3600 if started else -1
+        logger.info(f"🔄 每日维护：浏览器已运行 {uptime_h:.1f}h 且避开整/半点，"
+                    f"现在关闭，{delay_min:.1f} 分钟后重启")
         try:
-            await self._do_restart()
+            await self._do_stop()
+            await asyncio.sleep(delay_min * 60)
+            await self._do_start()
         except Exception as e:
             logger.error(f"🔄 维护重启执行失败: {e}")
         finally:
-            self._done = True
-            self._save()
-            self._publish()
+            self._in_progress = False
         return True
 
-    async def _do_restart(self):
+    async def _do_stop(self):
         if self.hub is None:
-            logger.error("[维护] 找不到 HubBrowser，跳过重启")
+            logger.error("[维护] 找不到 HubBrowser，跳过关闭")
             return
-        await self.hub.restart()
+        # 停机前逐平台 ack（复位页面级状态；恢复在 _do_start 的 ack_restart）
         for name, backend in self.backends.items():
             try:
                 await backend.ack_restart()
             except Exception as e:
-                # 无人值守时段登录可能需要扫码失败属正常；下一轮看门狗/扫描兜底
+                logger.error(f"[维护] {name} 停机 ack 失败: {e}")
+        await self.hub.stop()
+        logger.info("🔄 浏览器已关闭（维护）")
+
+    async def _do_start(self):
+        if self.hub is None:
+            return
+        await self.hub.start()
+        await self.hub._close_blank_pages()
+        # 恢复各平台监控页（含重新登录；无人值守扫码失败由看门狗/扫描兜底）
+        for name, backend in self.backends.items():
+            try:
+                await backend.ack_restart()
+            except Exception as e:
                 logger.error(f"[维护] {name} 重启后重登录失败: {e}")
-        logger.info("🔄 浏览器重启完成")
+        logger.info("🔄 浏览器重启完成（维护）")

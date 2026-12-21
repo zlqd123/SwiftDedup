@@ -17,6 +17,7 @@ about:blank 占位页（独立 renderer 进程，实测 ~74-80MB）。
 import os
 import asyncio
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -39,8 +40,16 @@ class HubBrowser:
         from playwright.async_api import async_playwright
         cfg = self.config.browser
         self.headless = not self.config.development
-        user_data_dir = Path(cfg.get('user_data_dir', './data/browser_profile'))
+        self.started_at = time.time()   # 维护调度用：距上次启动的 uptime 基准
+        user_data_dir = Path(cfg.get('user_data_dir')
+                             or self.config.data_root / 'browser_profile')
         user_data_dir.mkdir(parents=True, exist_ok=True)
+        # 启动前清可丢弃缓存（此时浏览器一定没在跑）：统一清理见 monitor/cleanup.py
+        cleanup_cfg = (self.config.maintenance or {}).get('cleanup') or {}
+        if cleanup_cfg.get('enabled', True):
+            from .cleanup import prune_browser_cache
+            prune_browser_cache(user_data_dir,
+                                float(cleanup_cfg.get('browser_cache_days', 30)))
 
         # ---- 维护档位 ----
         #   shell(默认) = A 级削内存参数 + chromium-headless-shell 轻量内核（无头时）。

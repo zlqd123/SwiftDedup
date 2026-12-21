@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwiftDedup · 信源管理</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+<style>__PLAT_CSS__</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="信源管理">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">信源管理</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+ <div class="card"><h2>信源管理</h2><div id="sources"></div>
+  <div class="mute">新信源：号(可选) + 名称 → 新建；关联/解除在各行内进行；号不回收。</div>
+  <form id="new-src" class="inline-form">
+    <input id="ns-id" placeholder="信源号(留空自动)"><input id="ns-name" placeholder="信源名">
+    <button type="submit">新建信源</button></form>
+  <div class="mute" style="margin-top:6px">信源=判重池；下面的“抓取名单”决定这些账号是否真的被监控。</div></div>
+ <div class="card"><h2>抓取名单（平台 watchlist）</h2><div id="watchlist"></div>
+  <form id="add-wl" class="inline-form">
+    <select id="wl-plat"></select>
+    <input id="wl-uid" placeholder="账号 uid（数字）">
+    <input id="wl-name" placeholder="昵称（可选）">
+    <select id="wl-link"><option value="0">未关联</option></select>
+    <button type="submit">加入抓取</button></form>
+  <div class="mute">只有名单内的账号才会被监控/落盘；名单可在 sources.yaml 之外随时增删。
+   部分平台还需该账号在浏览器的“关注”列表中。</div></div>
+ <div class="card"><h2>待认领账号</h2><div id="unclaimed"></div></div>
+ <div class="card"><h2>昵称管理（跨平台）</h2><div id="nicks"></div>
+  <button id="nicks-refresh" class="btn-min">刷新昵称</button>
+  <div class="mute" style="margin-top:6px">同一昵称同时出现在两个平台时标注「同名跨平台」；改名写入对应平台 watchlist.json 的 nicknames（随时热载）。改名留空=删除缓存。</div></div>
+ <div class="card"><h2>判重日志（近失段一并记录）</h2>
+  <div class="table-wrap logwrap">
+  <table class="log" id="log"><thead><tr><th>时间</th><th>决定</th><th>平台 · 账号</th><th>动态id</th><th>详情</th></tr></thead>
+  <tbody></tbody></table></div>
+  <div class="toolbar"><button id="more-log" class="btn-min">加载更多</button></div>
+</div>
+</main>
+<script>
+const PLATFORMS=__PLAT_BOOT__;
+const PLAT_CN=Object.fromEntries(PLATFORMS);
+const PLAT_OPTS=PLATFORMS.map(([v,n])=>'<option value="'+v+'">'+n+'</option>').join('');
+if(document.getElementById('wl-plat')) document.getElementById('wl-plat').innerHTML = PLAT_OPTS;
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+const KIND_CN_EV = {duplicate:'重复', canonical:'主帖', exact:'精确命中', near_miss:'近失',
+  unclaimed:'未关联', released:'放行', mode:'模式', seed_done:'播种完成',
+  fingerprint:'指纹', skipped_lottery:'抽奖跳过', empty_text:'无文字', known:'已见过',
+  skipped_empty_forward:'空转发跳过'};
+const MOODE_UNUSED = 0;
+function platOf(p){ return PLAT_CN[p] || p; }
+function cntFmt(c){
+  const ks = Object.keys(c).sort((a,b)=>b.localeCompare(a)).slice(0,3);
+  return ks.map(k=>k.slice(4,6).replace(/^0/,'') + '月' + k.slice(6,8).replace(/^0/,'') + '日 ' + c[k]).join(' · ') || '—';
+}
+function modeOf(m){ return m; }
+let logOffset = 0;
+const NICKD = {};   // 平台 → {uid: 昵称}
+const nickOf = (p, u) => ((NICKD[p] || {})[String(u)]) || '';
+async function api(p, opt){const r=await fetch(p,opt);return r.json();}
+async function refresh(){
+  const s = await api('/ui/sd/stats');
+  SIDS = (s.sources || []).map(x =>
+    ({sid: x.sid, sid3: x.sid3, name: x.name}));  SRCNAMES = {};
+  SIDS.forEach(x => SRCNAMES[x.sid] = x.name);
+  loadWatchlist();
+  document.getElementById('sources').innerHTML = s.sources.map(x=>{
+    const accts = Object.entries(x.accounts||{}).map(([p,us])=>
+      `<span class="tag ${p}">${platOf(p)}</span>`+us.map(u=>
+        `<span class="tag ${p}">${esc(nickOf(p,u) || u)}</span><button class="btn-min" onclick="unlink('${x.sid}','${p}','${u}',this)">×</button>`).join('')
+    ).join(' ');
+    return `<div style="margin:6px 0"><b>${x.sid3||x.sid}</b> ${x.name}
+      <span class="mute">近3日发放：${cntFmt(x.counters||{})}</span><br>${accts}
+      <button class="btn-min" onclick="srcRename(${x.sid})">改名</button>
+      <label class="mute" style="margin-left:6px;cursor:pointer">去重
+      <input type="checkbox" ${x.dedup !== false ? 'checked' : ''} onchange="srcDedup(${x.sid},this.checked)"></label>
+      <button class="btn-min warn" onclick="srcDel(${x.sid},this)">删除</button>
+      <form style="display:inline;margin-left:6px" onsubmit="return linkIn(${x.sid})">
+      <select id="lkg-${x.sid}">${PLAT_OPTS}</select>
+      <input id="lk-${x.sid}" placeholder="账号 UID" style="width:170px">
+      <button class="btn-min">关联</button></form></div>`}).join('')
+    || '<div class="mute">尚未定义任何信源 — 到 sources.yaml 手动填写或下方新建</div>';
+  document.getElementById('unclaimed').innerHTML =
+    Object.entries(s.unclaimed||{}).map(([p,us])=> us.map(u=>
+      `<span class="tag ${p}">${platOf(p)}：${esc(nickOf(p, u.uid||u) || u.uid||u)}<span class="dim">${esc(u.uid||u)}</span></span>`).join(' ')).join('<br>')
+    || '<span class="mute">无</span>';
+}
+let SIDS = [];
+function sidOpts(cur){
+  const c = Number(cur) || 0;
+  return '<option value="0"' + (c ? '' : ' selected') + '>未关联</option>'
+    + SIDS.map(s => '<option value="' + s.sid + '"' + (c === s.sid ? ' selected' : '') + '>'
+      + esc(s.sid3 || s.sid) + ' ' + esc(s.name || '') + '</option>').join('');
+}
+async function loadWatchlist(){
+  let d = {};
+  PLATFORMS.forEach(([p]) => d[p] = []);
+  try { d = await api('/api/sd/watchlist'); } catch(e) {}
+  document.getElementById('wl-link').innerHTML = sidOpts(0);
+  const row = (p, x) => '<div class="wl-row">'
+    + '<span class="tag ' + p + '">' + platOf(p) + '</span>'
+    + '<span class="wl-u">' + esc(x.uid) + '</span>'
+    + '<span class="wl-n" id="wn-' + p + '-' + x.uid + '">' + esc(x.name || '(无昵称)') + '</span>'
+    + `<button class="btn-min" onclick="wlNick('${p}','${x.uid}')">改昵称</button>`
+    + `<select onchange="linkAcc('${p}','${x.uid}', this.value)">${sidOpts(x.sid)}</select>`
+    + `<button class="btn-min" onclick="wlDel('${p}','${x.uid}',this)">×</button></div>`
+  const render = (p, arr) => (arr || []).length
+    ? arr.map(x => row(p, x)).join('')
+    : '<div class="mute">（空）</div>';
+  document.getElementById('watchlist').innerHTML = PLATFORMS.map(([p, label], i) =>
+    '<div' + (i ? ' style="margin-top:10px"' : '') + '><b>' + esc(label) + '</b></div>'
+    + render(p, d[p])).join('');
+}
+async function wlNick(p, uid){
+  const cur = document.getElementById('wn-' + p + '-' + uid).textContent;
+  const name = prompt('新昵称（留空=清除）', cur === '(无昵称)' ? '' : cur);
+  if (name === null) return;
+  await api('/api/sd/nickname', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({platform:p, uid:uid, name:name.trim()})});
+  loadWatchlist(); loadNicks();
+}
+async function linkAcc(p, uid, sidV){
+  await api('/api/sd/link', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({platform:p, uid:uid, sid:Number(sidV) || 0})});
+  loadWatchlist(); refresh();
+}
+async function wlDel(p, uid, btn){
+  armDel(btn, async () => {
+    await fetch(`/api/sd/watchlist/${p}/${uid}`, {method:'DELETE'});
+    loadWatchlist();
+  });
+}
+document.getElementById('add-wl').onsubmit = async function(e){
+  e.preventDefault();
+  const p = document.getElementById('wl-plat').value;
+  const uid = document.getElementById('wl-uid').value.trim();
+  const name = document.getElementById('wl-name').value.trim();
+  const sid = Number(document.getElementById('wl-link').value) || 0;
+  if(!uid) return;
+  const r = await fetch('/api/sd/watchlist', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({platform:p, user_id:uid, name: name || undefined})});
+  const d = await r.json().catch(()=>({}));
+  if(d.error){ alert(d.error); return; }
+  document.getElementById('wl-uid').value = '';
+  document.getElementById('wl-name').value = '';
+  if(sid) await linkAcc(p, uid, String(sid));
+  loadWatchlist();
+};
+async function linkIn(sid){
+  const p = document.getElementById('lkg-'+sid).value;
+  const uid = document.getElementById('lk-'+sid).value.trim();
+  if(!uid) return false;
+  await api('/api/sd/link', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({platform:p, uid:uid, sid:sid})});
+  document.getElementById('lk-'+sid).value = '';
+  refresh(); loadWatchlist(); return false;
+}
+let SRCNAMES = {};
+async function srcRename(sid){
+  const name = prompt('信源新名称', SRCNAMES[sid] || '');
+  if (name === null) return;
+  await api('/api/sd/source/'+sid, {method:'PATCH', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({name: name.trim()})});
+  refresh();
+}
+function armDel(btn, fn){
+  if (btn.dataset.armed === '1'){ fn(); return; }
+  btn.dataset.armed = '1';
+  btn.dataset.label = btn.textContent;
+  btn.textContent = '确定删除？';
+  btn.classList.add('warn');
+  setTimeout(() => {
+    if (btn.isConnected && btn.dataset.armed === '1'){
+      btn.textContent = btn.dataset.label;
+      btn.classList.remove('warn');
+      delete btn.dataset.armed;
+    }
+  }, 3000);
+}
+async function srcDel(sid, btn){
+  armDel(btn, async () => {
+    await api('/api/sd/source/'+sid, {method:'DELETE'});
+    refresh(); loadWatchlist();
+  });
+}
+async function srcDedup(sid, on){
+  const r = await api('/api/sd/source/'+sid, {method:'PATCH',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify({dedup: !!on})});
+  if (r && r.error) alert('切换失败: ' + r.error);
+}
+async function unlink(sid, p, u, btn){
+  armDel(btn, async () => {
+    await fetch(`/api/sd/source/${sid}/account/${p}/${u}`, {method:'DELETE'});
+    refresh();
+  });
+}
+document.getElementById('new-src').onsubmit = async function(e){
+  e.preventDefault();
+  const id = document.getElementById('ns-id').value.trim();
+  const name = document.getElementById('ns-name').value.trim();
+  await api('/api/sd/source',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: id||null, name})});
+  refresh();
+};
+async function loadNicks(){
+  const d = await api('/api/sd/nicknames');
+  Object.keys(d).filter(k => k !== 'cross').forEach(p => NICKD[p] = d[p]);
+  const crossNames = new Set();
+  Object.values(d.cross||{}).forEach(c=>crossNames.add(c.name));
+  const mk = (plat, title) => {
+    const entries = Object.entries(d[plat]||{}).sort((a,b)=>a[1].localeCompare(b[1],'zh'));
+    return '<div><h3>'+title+'</h3>' + entries.map(([uid,name])=>{
+      const cross = crossNames.has(name);
+      return '<div class="nk-row'+(cross?' cross':'')+'">'
+        + '<span class="nk-u">'+uid+'</span><span class="nk-n">'+esc(name)+'</span>'
+        + (cross?'<span class="tag near_miss">同名跨平台</span>':'')
+        + `<button class="btn-min" onclick="editNick('${plat}','${uid}',this)">改名</button></div>`;
+    }).join('') + '</div>';
+  };
+  document.getElementById('nicks').innerHTML =
+    '<div class="nk-wrap">'+PLATFORMS.map(([p, label])=>mk(p, label+'昵称')).join('')+'</div>';
+}
+function editNick(plat, uid, btn){
+  const cur = btn.closest('.nk-row').querySelector('.nk-n').textContent;
+  const name = prompt('新昵称（留空=删除该缓存）', cur);
+  if (name === null) return;
+  api('/api/sd/nickname',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({platform:plat, uid:uid, name:name.trim()})}).then(loadNicks);
+}
+document.getElementById('nicks-refresh').onclick = loadNicks;
+loadNicks();
+
+async function loadLog(){
+  const d = await api('/api/sd/log/dedup?limit='+(60+logOffset));
+  const rows = d.events.slice().reverse().map(ev=>{
+    const who = ev.platform ? `${platOf(ev.platform)} <span class="dim">${esc(nickOf(ev.platform, ev.uid) || ev.uid || '')}</span>` : '';
+    const what = ev.dup_of ? `→ ${platOf(ev.dup_of.platform)}:${ev.dup_of.pid} (${esc(ev.aid||ev.dup_of.aid||'原帖无聚合号')})` : (ev.aid?`聚合号 ${esc(ev.aid)}`:'');
+    const txt = ev.text ? `<div class="mute" style="white-space:normal">“${esc(ev.text)}”</div>` : '';
+    return `<tr><td>${new Date((ev.time||0)*1000).toLocaleString()}</td><td>${KIND_CN_EV[ev.kind]||ev.kind||''}${ev.score?(' '+(ev.score*100|0)+'%'):''}</td>
+      <td>${who}</td><td>${ev.pid||''}</td><td>${what}${txt}</td></tr>`}).join('');
+  document.querySelector('#log tbody').innerHTML = rows;
+  const logBox = document.querySelector('#log').parentElement;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+document.getElementById('more-log').onclick = function(){
+  logOffset += 200; loadLog();
+};
+refresh(); loadLog();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

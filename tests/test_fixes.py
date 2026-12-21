@@ -1,57 +1,44 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""审查修复回归测试（无 pytest 依赖，直接运行：python tests/test_fixes.py）
+"""Core regressions run with unittest discovery or python tests/test_fixes.py.
 
-覆盖 2026-10 审查修复的关键路径：
-1. adfilter._build_history 历史学习（曾因元组解包顺序错误完全失效）
-2. registry 运行层覆盖语义：换源/解绑/删除对 yaml 定义的信源生效、
-   dedup 开关不因改名/换源丢失、重启（reload）不回弹
-3. ledger 内存索引：aid 反查、同秒复合游标翻页不漏帖
-4. engine 换信源重发号日志的 from_sid 字段（曾被覆盖成 to_sid）
-5. engine 模糊判重时间窗（window_records 二分路径）与逐字判重
-6. ledger 日志环形缓冲读取代全量文件读
+Real plugin integrations are opt-in: set SWIFTDEDUP_PLUGIN_TESTS=1.
+Core tests always use isolated stub platforms, even when plugins are installed.
 """
 
 import asyncio
 import json
-import shutil
+import os
 import sys
 import tempfile
 import time
+import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from monitor.core import platform as platform_registry
 from monitor.dedup.ledger import Ledger
 from monitor.dedup.registry import SourceRegistry
 from monitor.dedup.engine import DedupEngine
 
-PASS = []
-
 
 def check(name, cond, detail=''):
     if cond:
-        PASS.append(name)
-        print(f'  ✓ {name}')
+        print(f'  [PASS] {name}')
     else:
-        print(f'  ✗ {name} {detail}')
+        print(f'  [FAIL] {name} {detail}')
         raise AssertionError(name)
 
 
 # ---------------------------------------------------------------- 1. adfilter
 
-def test_adfilter_history(tmp: Path):
+def _check_adfilter_history(tmp: Path):
     print('[1] adfilter 冷启动历史学习')
-    # platform/ 与标准库 platform 同名，须按插件加载方式取得 sdplat 包再导入；
-    # 主仓库单独 checkout（无 platform/ 插件仓）时跳过本组
-    root = Path(__file__).resolve().parents[1]
-    if not (root / 'platform' / 'plugin.py').exists():
-        print('  - 跳过（未安装 platform/ 插件仓）')
-        return
-    from monitor.core.platform import load_plugins
-    load_plugins(root / 'platform')
     from sdplat.weibo.adfilter import AdFilter, match_key
     cache = tmp / 'wcache'
     tpl_lines = ['————', '新版本上线啦', '详情见 https://t.cn/xxx']
@@ -76,36 +63,36 @@ def test_adfilter_history(tmp: Path):
 
 # ---------------------------------------------------------------- 2. registry
 
-def test_registry_runtime_overrides(tmp: Path):
+def _check_registry_runtime_overrides(tmp: Path):
     print('[2] registry 运行层覆盖语义')
     tmp.mkdir(parents=True, exist_ok=True)
     yml = tmp / 'sources.yaml'
     yml.write_text(
         'sources:\n'
         '  - id: "1"\n    name: 舟系\n'
-        '    accounts:\n      weibo: ["a", "b"]\n'
+        '    accounts:\n      stub_a: ["a", "b"]\n'
         '  - id: "2"\n    name: 终系\n'
-        '    accounts:\n      weibo: ["c"]\n'
+        '    accounts:\n      stub_a: ["c"]\n'
         '  - id: "3"\n    name: 待删\n'
-        '    accounts:\n      bili: ["z"]\n',
+        '    accounts:\n      stub_b: ["z"]\n',
         encoding='utf-8')
     reg = SourceRegistry(str(yml), str(tmp / 'reg'))
-    check('初始归属', reg.sid_of('weibo', 'a') == 1)
+    check('初始归属', reg.sid_of('stub_a', 'a') == 1)
 
     # a 从信源1换到信源2
-    reg.upsert_link('weibo', 'a', 2)
+    reg.upsert_link('stub_a', 'a', 2)
     reg.reload()   # 模拟重启
-    check('换源后 a 归属信源2（reload 不回弹）', reg.sid_of('weibo', 'a') == 2,
-          f"got {reg.sid_of('weibo', 'a')}")
+    check('换源后 a 归属信源2（reload 不回弹）', reg.sid_of('stub_a', 'a') == 2,
+          f"got {reg.sid_of('stub_a', 'a')}")
     check('信源1不再列出 a',
-          'a' not in (reg.source(1)['accounts'].get('weibo') or []))
+          'a' not in (reg.source(1)['accounts'].get('stub_a') or []))
 
     # 解绑 yaml 定义的 b
-    reg.unlink('weibo', 'b', 1)
+    reg.unlink('stub_a', 'b', 1)
     reg.reload()
-    check('解绑 yaml 账号后不复活', reg.sid_of('weibo', 'b') is None)
+    check('解绑 yaml 账号后不复活', reg.sid_of('stub_a', 'b') is None)
     check('解绑账号回到待认领',
-          any(r['uid'] == 'b' for r in reg.unclaimed().get('weibo', [])))
+          any(r['uid'] == 'b' for r in reg.unclaimed().get('stub_a', [])))
 
     # dedup 开关保持：关掉 → 改名 → reload
     reg.set_dedup(1, False)
@@ -119,18 +106,18 @@ def test_registry_runtime_overrides(tmp: Path):
     reg.reload()
     check('删除 yaml 信源后不复活', reg.source(3) is None)
     check('被删信源账号回待认领',
-          any(r['uid'] == 'z' for r in reg.unclaimed().get('bili', [])))
+          any(r['uid'] == 'z' for r in reg.unclaimed().get('stub_b', [])))
 
     # UI 新建信源 + 换回：runtime-only 信源正常
     sid = reg.create_source(name='新池')
-    reg.upsert_link('weibo', 'b', sid)
+    reg.upsert_link('stub_a', 'b', sid)
     reg.reload()
-    check('新建信源挂账号（reload 存活）', reg.sid_of('weibo', 'b') == sid)
+    check('新建信源挂账号（reload 存活）', reg.sid_of('stub_a', 'b') == sid)
 
 
 # ---------------------------------------------------------------- 3. ledger
 
-def test_ledger_indexes(tmp: Path):
+def _check_ledger_indexes(tmp: Path):
     print('[3] ledger 索引与复合游标')
     tmp.mkdir(parents=True, exist_ok=True)
     led = Ledger(str(tmp / 'dedup'))
@@ -167,7 +154,7 @@ def test_ledger_indexes(tmp: Path):
 
 # ---------------------------------------------------------------- 4-5. engine
 
-async def test_engine(tmp: Path):
+async def _check_engine(tmp: Path):
     print('[4] engine 重发号/判重')
     tmp.mkdir(parents=True, exist_ok=True)
     yml = tmp / 'esources.yaml'
@@ -175,45 +162,41 @@ async def test_engine(tmp: Path):
     reg = SourceRegistry(str(yml), str(tmp / 'ereg'))
     reg.create_source(sid=1, name='池一')
     reg.create_source(sid=2, name='池二')
-    reg.upsert_link('weibo', 'u1', 1)
+    reg.upsert_link('stub_a', 'u1', 1)
     led = Ledger(str(tmp / 'ededup'))
     cfg = SimpleNamespace(dedup={'enabled': True, 'fuzzy_threshold': 0.6,
                                  'window_hours': 1.0, 'near_miss_low': 0.4})
     eng = DedupEngine(cfg, reg, led)
-    eng.publish_ts = lambda platform, post: float(post['ts'])   # 测试用可控时间
 
     base = time.time() - 3600
     text = '这是跨平台完全一致的一条动态内容，用于验证判重引擎。' * 2
 
     def mk(pid, ts, body):
-        # 同时给 text_raw/content/idstr：装了平台插件走 hook、
-        # 主仓库单独 checkout 走通用兜底，两条路径都能判
-        return {'id': pid, 'idstr': pid, 'ts': ts,
-                'text_raw': body, 'content': body}
+        return {'id': pid, 'ts': ts, 'content': body}
 
-    r1 = await eng.ingest('weibo', 'u1', mk('p1', base, text))
+    r1 = await eng.ingest('stub_a', 'u1', mk('p1', base, text))
     check('首帖 canonical', r1['decision'] == 'canonical', str(r1))
     # 同池同文不同 pid → 逐字重复
-    r2 = await eng.ingest('weibo', 'u1', mk('p2', base + 600, text))
+    r2 = await eng.ingest('stub_a', 'u1', mk('p2', base + 600, text))
     check('同池同文判重', r2['decision'] == 'duplicate' and r2['reason'] == 'exact', str(r2))
     # 窗口外（+10h）模糊不比、逐字仍命中
-    r3 = await eng.ingest('weibo', 'u1', mk('p3', base + 36000,
+    r3 = await eng.ingest('stub_a', 'u1', mk('p3', base + 36000,
                                              text + ' 尾巴上多了一点字'))
     check('窗口外近似文不误判', r3['decision'] == 'canonical', str(r3))
     # 窗口内近似文（与任一已见文本都不同字）→ fuzzy
-    r4 = await eng.ingest('weibo', 'u1', mk('p4', base + 1200,
+    r4 = await eng.ingest('stub_a', 'u1', mk('p4', base + 1200,
                                              text + ' 另一条不一样的尾巴字'))
     check('窗口内近似文 fuzzy 命中', r4['decision'] == 'duplicate'
           and r4['reason'] == 'fuzzy', str(r4))
 
     # 换源重发号：日志 from_sid 应是旧 sid=1
-    reg.upsert_link('weibo', 'u1', 2)
-    moved = eng.reissue_for_account('weibo', 'u1', 2)
+    reg.upsert_link('stub_a', 'u1', 2)
+    moved = eng.reissue_for_account('stub_a', 'u1', 2)
     check('重发号执行', moved >= 1)
     ev = [e for e in led.read_log(50) if e.get('kind') == 'reissue']
     check('reissue 日志 from_sid=旧源', ev and str(ev[0].get('from_sid')) == '1',
           str(ev[0] if ev else None))
-    rec = led.get_alias('weibo', 'p1')
+    rec = led.get_alias('stub_a', 'p1')
     check('重发号后新旧聚合号都可反查',
           led.aid_index.get(rec['aid']) is rec and
           all(led.aid_index.get(a) is rec for a in rec['aids']))
@@ -221,7 +204,7 @@ async def test_engine(tmp: Path):
 
 # ---------------------------------------------------------------- 6. log ring
 
-def test_log_ring(tmp: Path):
+def _check_log_ring(tmp: Path):
     print('[5] 判重日志环形缓冲')
     tmp.mkdir(parents=True, exist_ok=True)
     led = Ledger(str(tmp / 'ldedup'))
@@ -234,74 +217,135 @@ def test_log_ring(tmp: Path):
     check('重启后 ring 预填充', len(led2.read_log(10)) == 10)
 
 
-async def test_burst_and_video(tmp: Path):
-    print('[6] B站视频简介并入指纹 + 同步突发兜底')
-    tmp.mkdir(parents=True, exist_ok=True)
-    root = Path(__file__).resolve().parents[1]
-    if (root / 'platform' / 'plugin.py').exists():
-        from monitor.core.platform import load_plugins
-        load_plugins(root / 'platform')
-        from sdplat.bili.browser import BrowserManager
-        parse_feed_item = BrowserManager.parse_feed_item
-        item = {
-            "id_str": "1263452367722905618", "type": "DYNAMIC_TYPE_AV",
-            "modules": {
-                "module_author": {"mid": 161775300, "name": "明日方舟", "pub_ts": 1},
-                "module_dynamic": {"desc": {"text": ""},
-                    "major": {"archive": {"bvid": "BV1test",
-                                           "title": "一分（多）钟看泰拉#5",
-                                           "desc": "一包动物饼干的时间了解一个泰拉知识，关注我的频道。",
-                                           "cover": "https://i0.hdslb.com/x.jpg"}}},
-                "module_stat": {}}}
-        d = parse_feed_item(item)
-        check('视频简介并入 content', '一包动物饼干' in (d.get('content') or ''),
-              repr(d.get('content')))
-        check('视频标题保留在 title', d.get('title') == '一分（多）钟看泰拉#5')
-    else:
-        print('  - 跳过视频简介用例（未安装插件仓）')
+def _check_video_content():
+    from sdplat.bili.browser import BrowserManager
+    parse_feed_item = BrowserManager.parse_feed_item
+    item = {
+        "id_str": "1263452367722905618", "type": "DYNAMIC_TYPE_AV",
+        "modules": {
+            "module_author": {"mid": 161775300, "name": "明日方舟", "pub_ts": 1},
+            "module_dynamic": {"desc": {"text": ""},
+                "major": {"archive": {"bvid": "BV1test",
+                                       "title": "一分（多）钟看泰拉#5",
+                                       "desc": "一包动物饼干的时间了解一个泰拉知识，关注我的频道。",
+                                       "cover": "https://i0.hdslb.com/x.jpg"}}},
+            "module_stat": {}}}
+    d = parse_feed_item(item)
+    check('视频简介并入 content', '一包动物饼干' in (d.get('content') or ''),
+          repr(d.get('content')))
+    check('视频标题保留在 title', d.get('title') == '一分（多）钟看泰拉#5')
 
+
+async def _check_burst(tmp: Path):
+    print('[6] engine sync burst')
+    tmp.mkdir(parents=True, exist_ok=True)
     yml = tmp / 'b9.yaml'
     yml.write_text('sources: []' + chr(10), encoding='utf-8')
     reg = SourceRegistry(str(yml), str(tmp / 'breg'))
     reg.create_source(sid=9, name='池九')
-    reg.upsert_link('weibo', 'u9', 9)
-    reg.upsert_link('bili', 'b9', 9)
+    reg.upsert_link('stub_a', 'u9', 9)
+    reg.upsert_link('stub_b', 'b9', 9)
     led = Ledger(str(tmp / 'bdedup'))
     cfg = SimpleNamespace(dedup={'enabled': True, 'fuzzy_threshold': 0.6,
                                  'window_hours': 1.0, 'near_miss_low': 0.4,
                                  'sync_burst_window': 60})
     eng = DedupEngine(cfg, reg, led)
-    eng.publish_ts = lambda platform, post: float(post['ts'])
 
     def mk(pid, ts_, body):
-        return {'id': pid, 'idstr': pid, 'ts': ts_, 'text_raw': body, 'content': body}
+        return {'id': pid, 'ts': ts_, 'content': body}
 
     base = time.time()
-    r1 = await eng.ingest('weibo', 'u9', mk('x1', base, '甲平台发布的完全不同的内容甲'))
+    r1 = await eng.ingest('stub_a', 'u9', mk('x1', base, '甲平台发布的完全不同的内容甲'))
     check('突发兜底前首发 canonical', r1['decision'] == 'canonical', str(r1))
-    r2 = await eng.ingest('bili', 'b9', mk('x2', base + 26, 'totally different text 乙'))
+    r2 = await eng.ingest('stub_b', 'b9', mk('x2', base + 26, 'totally different text 乙'))
     check('60s 内跨平台同量 → sync_burst 跳过', r2['decision'] == 'duplicate'
           and r2['reason'] == 'sync_burst', str(r2))
-    rec = led.get_alias('bili', 'x2')
+    rec = led.get_alias('stub_b', 'x2')
     check('dup_of 指向先发平台 canonical', (rec.get('dup_of') or {}).get('pid') == 'x1',
           str(rec.get('dup_of')))
-    r3 = await eng.ingest('bili', 'b9', mk('x3', base + 3600, '丙 另一段独立内容丙'))
+    r3 = await eng.ingest('stub_b', 'b9', mk('x3', base + 3600, '丙 另一段独立内容丙'))
     check('窗口外不受影响', r3['decision'] == 'canonical', str(r3))
 
 
-async def main():
-    tmp = Path(tempfile.mkdtemp(prefix='sd_test_'))
+@contextmanager
+def isolated_registry():
+    # Preserve dictionary identity: engine and other modules retain DISPLAY_NAME.
+    with mock.patch.dict(platform_registry._PLUGINS, {}, clear=True), \
+            mock.patch.dict(platform_registry._DISPLAY, {'sd': 'SwiftDedup'}, clear=True):
+        yield
+
+
+@contextmanager
+def core_platforms():
+    with isolated_registry():
+        for name in ('stub_a', 'stub_b'):
+            platform_registry.register(SimpleNamespace(
+                name=name, display_name=name,
+                extract_pid=lambda post: str(post['id']),
+                publish_ts=lambda post: float(post['ts']),
+                fingerprint_text=lambda post: post['content'],
+                lottery_filtered=lambda post: False,
+            ))
+        yield
+
+
+@contextmanager
+def real_plugins(root):
+    # Isolate import caches as well as registration, so test order cannot reuse a
+    # previously imported plugin or leave its registrations in the core suite.
+    saved = {name: module for name, module in sys.modules.copy().items()
+             if name == 'sdplat' or name.startswith(('sdplat.', 'sdplat_'))}
+    for name in saved:
+        del sys.modules[name]
     try:
-        test_adfilter_history(tmp / '1')
-        test_registry_runtime_overrides(tmp / '2')
-        test_ledger_indexes(tmp / '3')
-        await test_engine(tmp / '4')
-        test_log_ring(tmp / '5')
-        await test_burst_and_video(tmp / '6')
-        print(f'\n全部通过：{len(PASS)} 项断言')
+        with isolated_registry():
+            platform_registry.load_plugins(root)
+            yield
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        for name in list(sys.modules):
+            if name == 'sdplat' or name.startswith(('sdplat.', 'sdplat_')):
+                del sys.modules[name]
+        sys.modules.update(saved)
+
+
+class CoreRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(core_platforms())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='sd_test_')))
+
+    def test_registry_runtime_overrides(self):
+        _check_registry_runtime_overrides(self.tmp)
+
+    def test_ledger_indexes(self):
+        _check_ledger_indexes(self.tmp)
+
+    def test_engine(self):
+        asyncio.run(_check_engine(self.tmp))
+
+    def test_log_ring(self):
+        _check_log_ring(self.tmp)
+
+    def test_burst(self):
+        asyncio.run(_check_burst(self.tmp))
+
+
+@unittest.skipUnless(os.environ.get('SWIFTDEDUP_PLUGIN_TESTS') == '1',
+                     'optional real-plugin integrations; set SWIFTDEDUP_PLUGIN_TESTS=1')
+class OptionalPluginIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1] / 'platform'
+        if not (root / 'plugin.py').is_file():
+            self.skipTest('optional platform repository is not installed')
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='sd_plugin_test_')))
+        self.enterContext(real_plugins(root))
+
+    def test_adfilter_history(self):
+        _check_adfilter_history(self.tmp)
+
+    def test_video_content(self):
+        # Only the pure parser is called; no browser is started.
+        _check_video_content()
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    unittest.main(verbosity=2)

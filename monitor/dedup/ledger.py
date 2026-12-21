@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 
-"""薄账本 — 别名表 / 指纹库 / 计数器 / 判重日志（docs/phase2_spec.md §1）
+"""薄账本 — 别名表 / 指纹库 / 计数器 / 判重日志
 
-落盘（均为薄文件，沿用项目"无数据库"风格）：
-    data/dedup/alias.json       别名账本 { "<platform>:<pid>": 记录 }
+落盘（均为薄文件，沿用项目"无数据库"风格；目录由构造参数 data_dir 决定，
+默认在 <data_root>/dedup/）：
+    alias.json       别名账本 { "<platform>:<pid>": 记录 }
     data/dedup/counters.json    序号计数器 { sid: { "YYYYMMDD": n } }
     data/dedup/fpr/<桶>.jsonl   指纹库（桶键 sid:{sid} 或 acct:{platform}:{uid}）
     data/dedup/dedup_log.jsonl  判重/放行日志（面板读）
     data/dedup/seed_state.json  播种幂等标记
 
-桶模型（spec §3.4 注册表）：涉判重的指纹按"信源池"归桶：
-- sid:{sid}            已入信源账号发的帖 + 已关联时的历史播种
-- acct:{platform}:{uid} 未关联账号的挂起指纹，关联后它自动并入信源池
-  （registry.buckets_for_sid 会同时取 sid 桶与各成员账号的 acct 桶，见 spec §1.1）
+桶模型：指纹稳定归属 acct:{platform}:{uid}，信源池由注册表的当前成员账号组成。
+历史 sid:{sid} 记录在加载时按 platform/uid 映射到账号桶，不重写旧 JSONL；
+缺 uid 时先从别名账本恢复，仍无法确定账号的旧记录保留原桶并告警。
+registry.buckets_for_sid 同时取当前成员的账号桶与兼容旧数据的 sid 桶。
 """
 
 import bisect
@@ -82,6 +83,7 @@ class Ledger:
             except Exception as e:
                 logger.error(f"counters.json 读取失败，按零计数启动: {e}")
                 self.counters = {}
+        legacy_sid_records = 0
         for f in self.fpr_dir.glob('*.jsonl'):
             recs = []
             for line in f.read_text(encoding='utf-8').splitlines():
@@ -92,11 +94,17 @@ class Ledger:
                     recs.append(json.loads(line))
                 except Exception:
                     continue
-            # 桶键以记录内 bucket 字段为准（文件名冒号转下划线，键不能靠文件名还原）
+            # 先读旧桶键，再按账号身份映射；文件名冒号转下划线，不能通用反解
             for rec in recs:
-                bucket = rec.get('bucket') or f.stem
+                bucket = self._fingerprint_bucket(rec.get('bucket') or f.stem, rec)
+                rec['bucket'] = bucket
+                if bucket.startswith('sid:'):
+                    legacy_sid_records += 1
                 self.buckets.setdefault(bucket, []).append(rec)
                 self.exact_index.setdefault(rec['h'], []).append(rec)
+        if legacy_sid_records:
+            logger.warning(f"[账本] {legacy_sid_records} 条旧指纹缺少账号信息，"
+                           "保留原 sid 桶；这些记录无法随账号换源")
         # 各桶按发布时间排序并建立平行 t 序列（_fuzzy_find 的时间窗二分用）
         for bucket, recs in self.buckets.items():
             recs.sort(key=lambda r: r.get('t') or 0)
@@ -140,9 +148,28 @@ class Ledger:
 
     # ---------- 指纹库 ----------
 
+    def _fingerprint_bucket(self, bucket: str, rec: dict) -> str:
+        """指纹按账号稳定归桶；仅在内存中恢复可确认的旧记录归属。"""
+        platform, uid = rec.get('platform'), rec.get('uid')
+        if platform and (uid is None or str(uid) == ''):
+            alias = self.get_alias(platform, str(rec.get('pid') or '')) or {}
+            uid = alias.get('uid')
+            if uid is not None and str(uid) != '':
+                rec['uid'] = uid
+        if platform and uid is not None and str(uid) != '':
+            return f'acct:{platform}:{uid}'
+        return bucket
+
     def append_fingerprint(self, bucket: str, rec: dict):
-        """rec: {h, g(list of [gram,ct]), platform, pid, uid, t}（内存 + jsonl 双写）"""
+        """rec: {h, g(list of [gram,ct]), platform, pid, uid, t}（内存 + jsonl 双写）
+
+        调用方仍可传历史 sid 桶键；实际写入稳定账号桶，避免换源后留下旧池指纹。
+        """
         rec = dict(rec)
+        bucket = self._fingerprint_bucket(bucket, rec)
+        rec['bucket'] = bucket
+        if bucket.startswith('sid:'):
+            logger.warning("[账本] 新增指纹缺少账号信息，保留原 sid 桶：{}", bucket)
         g = rec.get('g')
         if isinstance(g, Counter):
             rec['g'] = bags_to_json(g)
@@ -250,11 +277,13 @@ class Ledger:
         self.save_alias()
 
     def timeline_for_sid(self, sid: str, limit: int = 50, before_ts: Optional[float] = None,
-                         before_pid: Optional[str] = None):
-        """信源时间线：canonical 帖 + 已放行的 alias 帖，按 (发布时间, pid) 倒序。
+                         before_pid: Optional[str] = None,
+                         before_platform: Optional[str] = None):
+        """信源时间线：canonical 帖 + 已放行的 alias 帖，按 (发布时间, pid, 平台) 倒序。
 
-        翻页游标 (before_ts, before_pid)：同秒多帖不再被跳过；
-        不带 before_pid 的旧调用保持原先"严格早于 before_ts"的语义。"""
+        三字段游标区分跨平台同秒同 pid 的帖子。省略 before_platform 时保持旧的
+        (before_ts, before_pid) 语义；仅给时间仍为"严格早于 before_ts"。
+        """
         sid_s = str(sid)
         items = []
         for rec in self.sid_index.get(sid_s, ()):
@@ -267,11 +296,18 @@ class Ledger:
             if before_ts is not None:
                 if ts > before_ts:
                     continue
-                # 倒序列表（(t, pid) 降序）：游标之后 = ts 更小，或同秒且 pid 更小
-                if ts == before_ts and (before_pid is None or pid >= str(before_pid)):
-                    continue
+                if ts == before_ts:
+                    if before_pid is None:
+                        continue
+                    if before_platform is None:
+                        if pid >= str(before_pid):
+                            continue
+                    elif (pid, str(rec.get('platform') or '')) >= (
+                            str(before_pid), str(before_platform)):
+                        continue
             items.append(rec)
-        items.sort(key=lambda r: ((r.get('t') or 0), str(r.get('pid') or '')), reverse=True)
+        items.sort(key=lambda r: ((r.get('t') or 0), str(r.get('pid') or ''),
+                                  str(r.get('platform') or '')), reverse=True)
         return items[:limit]
 
     # ---------- 播种 ----------

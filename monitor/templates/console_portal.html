@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwiftDedup 控制台</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="控制台">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">控制台</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="page-head">
+    <h1>控制台</h1>
+    <p>判重与多平台监控的统一入口，点击卡片进入对应页面。</p>
+  </div>
+  <div class="card" id="status" aria-live="polite"><p class="mute">正在读取平台状态…</p></div>
+  <div class="grid" id="tiles"></div>
+</main>
+<script>
+const PS = __PS__;
+const PLAT_NAME = Object.fromEntries(PS || []);
+const CARDS = [
+  ["登录扫码", "/ui/login/", "各平台二维码登录、状态与重试"],
+  ["信源管理", "/ui/sd/", "信源编排、判重日志、抓取名单"],
+  ["信源面板", "/ui/events/", "登录/判重/平台事件实时流"],
+  ["操作账号", "/ui/opener/", "复用 Cookie 弹出有头浏览器手动加号"],
+  __PLAT_CARDS__
+  ["配置", "/ui/config/", "config.yaml 全部配置项（可编辑保存）"],
+];
+const esc = s => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+document.getElementById("tiles").innerHTML = CARDS.map(c =>
+  `<div class="tile"><h3><a href="${c[1]}">${c[0]}</a></h3><p>${c[2]}</p></div>`
+).join("");
+
+fetch("/api/login/status").then(r => r.json()).then(d => {
+  const rows = Object.entries(d).filter(([k]) => k !== "hub").map(([k, v]) => {
+    const st = v || {};
+    const cls = st.state === "logged_in" ? "ok" : (st.state === "failed" ? "bad" : "wait");
+    return `<div class="status-row"><span class="status-name">${esc(PLAT_NAME[k] || k)}</span>` +
+      `<span class="pill ${cls}">${esc(st.state || "idle")}</span>` +
+      `<span class="mute">${esc(st.message || "")}</span></div>`;
+  }).join("");
+  document.getElementById("status").innerHTML =
+    "<h2>平台状态</h2>" + (rows || '<p class="mute">暂无已注册平台</p>');
+}).catch(() => {
+  document.getElementById("status").innerHTML =
+    '<h2>平台状态</h2><p class="mute">状态读取失败，请确认服务仍在运行。</p>';
+});
+</script>
+</body>
+</html>

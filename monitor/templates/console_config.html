@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwiftDedup · 配置</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="配置">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">配置</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="page-head">
+    <h1>配置</h1>
+    <p>config.yaml 全部配置项；保存前自动备份为 .bak，多数项需重启进程后生效。</p>
+  </div>
+  <div class="card">
+    <h2>配置文件</h2>
+    <div class="path" id="path"></div>
+    <p class="mute">保存前自动备份为 .bak；多数配置项需重启进程后生效（判重模式等少数项可热改）。</p>
+    <div class="toolbar">
+      <button onclick="save()">保存全部配置</button>
+      <button class="ghost" onclick="load()">重新载入</button>
+      <span id="msg" class="mute" aria-live="polite"></span>
+    </div>
+  </div>
+  <div id="sections"></div>
+</main>
+<script>let CFG={};const PLAT_CN_LABELS=__PLAT_LABELS__;const LABELS={ api:"接口服务",port:"端口",host:"监听地址",external_base_url:"对外基址", dashboard:"启用网页面板",open_browser:"启动后自动打开浏览器", browser:"浏览器",channel:"内核通道",viewport:"视口",user_data_dir:"登录态目录", logging:"日志",console_level:"控制台日志级别",file_level:"文件日志级别", file:"日志文件",backup_days:"日志保留天数", maintenance:"每日维护",browser_restart:"浏览器重启", dedup:"判重与信源",fuzzy_threshold:"模糊相似度阈值", window_hours:"模糊判重窗口(小时)",near_miss_low:"近失下限", tail_note:"正文尾注",sources_file:"信源映射文件",data_dir:"判重账本目录", seeds:"历史播种路径",platform:"平台",path:"路径", platforms:"平台配置",monitor:"监控",storage:"存储", watchlist:"关注名单",content_filter:"广告模板过滤",temp_user_ids:"占位用户", enabled:"启用",check_interval:"检查间隔(秒)",badge_wait:"徽章等待(秒)", badge_confirm:"徽章确认(秒)",watchdog_interval:"看门狗间隔(秒)", watchdog_cooldown:"看门狗冷却(秒)",cache_dir:"缓存目录",max_per_user:"每用户上限", auto_subscribe:"查询即订阅",history_limit:"历史统计条数", repeat_threshold:"重复行阈值",recover_urls:"短链找回", max_templates:"模板版本上限",state_file:"过滤状态文件", development:"开发模式", min_uptime_hours:"距上次启动(时)",guard_minutes:"整半点护栏(分钟)", restart_delay_min:"关停后重启下限(分)",restart_delay_max:"关停后重启上限(分)", dashboard_level:"面板日志级别",width:"宽",height:"高",...PLAT_CN_LABELS,};const ALIAS={"chromium":"完整内核","chromium-headless-shell":"精简内核","INFO":"信息","DEBUG":"调试","WARNING":"警告","ERROR":"错误"};const CHOICES={ "logging.console_level":["INFO","DEBUG","WARNING","ERROR"], "logging.file_level":["INFO","DEBUG","WARNING","ERROR"], "logging.dashboard_level":["INFO","DEBUG","WARNING","ERROR"], "browser.channel":["chromium","chromium-headless-shell"]};function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}const PLBL={"watchlist.file":"名单路径"};function label(k,path){return PLBL[path]||LABELS[k]||k;}function alias(v){return ALIAS[v]||v;}function leaves(obj,path,out){  for(const [k,v] of Object.entries(obj||{})){    const p=path?path+"."+k:k;    if(v&&typeof v==="object"&&!Array.isArray(v)){leaves(v,p,out);}    else{const g0=path.split(".")[0];out.push({path:p,key:k,val:v,group:g0||k});}}}function render(){  const out=[];leaves(CFG,"",out);  const groups={};out.forEach(o=>{(groups[o.group]=groups[o.group]||[]).push(o);});  const rowHtml=o=>{      const p=esc(o.path),v=o.val;      let ctrl;      if(typeof v==="boolean"){        ctrl=`<label class="sw"><input type="checkbox" data-p="${p}" ${v?"checked":""}> 启用</label>`;}      else if(typeof v==="number"){        ctrl=`<input class="inp" type="number" data-p="${p}" value="${v}">`;}      else if(typeof v==="string"){        const ch=CHOICES[o.path];        ctrl=ch?`<select class="inp" data-p="${p}">${ch.map(c=>              `<option value="${c}" ${c===v?"selected":""}>${esc(alias(c))}</option>`).join("")}</select>`              :`<input class="inp" type="text" data-p="${p}" value="${esc(v)}">`;}      else{        ctrl=`<textarea class="inp" data-p="${p}" data-json="1" rows="2"              placeholder='JSON 数组/对象'>${esc(JSON.stringify(v))}</textarea>`;}      return `<tr><td class="k">${esc(label(o.key,o.path))}</td>        <td class="path">${p}</td><td class="v">${ctrl}</td></tr>`;};  document.getElementById("sections").innerHTML=Object.entries(groups).map(([g,items])=>{    if(g==="platforms"){const sub={};      items.forEach(o=>{const s=o.path.split(".")[1]||"(平台)";(sub[s]=sub[s]||[]).push(o);});      return Object.entries(sub).map(([s2,its])=>        `<div class="card"><h2>${esc(label(g))} · ${esc(label(s2))}         <span class="mute">${esc(g+"."+s2)}</span></h2>        <div class="table-wrap"><table class="cfg"><tbody>${its.map(rowHtml).join("")}</tbody></table></div></div>`).join("");}    const rows=items.map(rowHtml).join("");    return `<div class="card"><h2>${esc(label(g))} <span class="mute">${esc(g)}</span></h2>      <div class="table-wrap"><table class="cfg"><tbody>${rows}</tbody></table></div></div>`;}).join("");}function setPath(obj,path,val){const ks=path.split(".");let o=obj;  for(let i=0;i<ks.length-1;i++){if(typeof o[ks[i]]!=="object"||o[ks[i]]===null)o[ks[i]]={};    o=o[ks[i]];}o[ks[ks.length-1]]=val;}async function load(){const d=await (await fetch("/api/config")).json();  if(d.error){document.getElementById("msg").textContent=d.error;return;}  CFG=d.config;document.getElementById("path").textContent="文件："+d.path;  render();}async function save(){const inputs=document.querySelectorAll("[data-p]");  const out=JSON.parse(JSON.stringify(CFG));  inputs.forEach(el=>{const p=el.getAttribute("data-p");let v;    if(el.getAttribute("data-json")){try{v=JSON.parse(el.value);}catch(e){v=el.value;}}    else if(el.type==="checkbox"){v=el.checked;}    else if(el.type==="number"){v=Number(el.value);}    else{v=el.value;}    setPath(out,p,v);});  const r=await (await fetch("/api/config",{method:"POST",    headers:{"Content-Type":"application/json"},body:JSON.stringify({config:out})})).json();  document.getElementById("msg").textContent=r.error?("失败："+r.error)    :("已保存（备份 "+r.backup+"），重启后生效");}load();</script>
+</body>
+</html>

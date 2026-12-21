@@ -14,13 +14,18 @@
 ```
 SwiftDedup/                      ← 框架仓库（不认识任何具体平台）
 ├── main.py                      ← 编排入口（见 §4 生命周期）
+├── notification.py              ← 公共 API：桌面通知（插件可调用）
 ├── monitor/
 │   ├── core/platform.py         ← 插件注册表 + 目录自动发现
 │   ├── dedup/engine.py          ← 判重引擎（ingest → 指纹 → 按信源分池比对）
 │   ├── dedup/seeder.py          ← 历史缓存播种
 │   ├── sd_api.py                ← 聚合管理页（信源管理 /ui/sd/、面板 /ui/events/）
 │   ├── hub_api.py               ← 统一 HTTP 端口
-│   └── hub_browser.py           ← 全插件共享的 Playwright 底层
+│   ├── hub_config.py            ← 配置读取 + data_root（运行数据根目录）
+│   ├── hub_browser.py           ← 全插件共享的 Playwright 底层
+│   ├── maintenance.py           ← 每日维护重启（全平台投票）
+│   ├── templating.py            ← 页面模板加载
+│   └── templates/               ← 框架页面模板（HTML/CSS）
 └── platform/                    ← 插件安装位
     └── <平台仓库> 可整仓 clone 到这里，或 clone 到一级子目录
 ```
@@ -54,6 +59,14 @@ from monitor.core.platform import (
 - `attr(name, 'hook_name')`：框架只在**需要时**取钩子并直接调用，
   平台没有实现某钩子时框架走默认行为（如 `attr(...,'lottery_filtered')` 为
   None 则不做抽奖过滤）。
+
+框架另外公开的插件可用 API（`notification` 位于仓库根，是插件唯一允许
+直接依赖的非 `monitor` 模块，签名视为稳定契约）：
+
+```python
+from notification import notify_login_needed
+notify_login_needed(str(qr_path), app_name="SwiftDedup")   # qr_path 可省略
+```
 
 ## 3. Plugin（注册入口）契约
 
@@ -113,7 +126,12 @@ class XxxService:
     async def prepare(self)              # 准备阶段（不登录）
     async def start(self) -> bool        # 登录 + 启动抓取；失败不抛异常
     async def stop(self)                 # ≤10s 收尾
+    def cleanup_jobs(self) -> list       # 可选：交给统一清理调度的定时任务
 ```
+
+`cleanup_jobs()` 返回 `monitor.cleanup.CleanupJob(name, interval, runner)` 列表，
+由框架在主循环里到点触发（失败隔离、日志统一）。缓存保留期等清理实现留在
+插件内，调度集中在 `monitor/cleanup.py`。
 
 框架按此 7 步编排（`main.py::start`）：
 
@@ -151,8 +169,12 @@ if self.engine:
 
 ## 5. 平台数据文件布局（约定俗成，框架只读）
 
+`data_root` 是运行数据根目录（默认 `./data`，可经 config.yaml 的
+`data_root` 或环境变量 `SWIFTDEDUP_DATA` 指到源码树之外），下文记作
+`<data_root>`。
+
 ```
-data/<名称>/
+<data_root>/<名称>/
 ├── watchlist.json    # users: [{uid, name}], nicknames: {uid: 昵称}
 │                     # 管理页「昵称管理（跨平台）」直接热载它
 ├── cache/user_<uid>/<pid>/<pid>.json   # 帖子纯平台数据（只增不改）
@@ -160,9 +182,12 @@ data/<名称>/
 └── ...
 ```
 
+插件里不要硬编码 `./data/...`：路径从 `config.data_root`（`PlatformConfig`
+属性，已带平台名）或 `config.storage` / `config.watchlist` 的配置项派生。
+
 - **watchlist.json** 决定监控哪些账号；`seeds`/播种器的
   `iter_seed_cache(path)` 按此布局遍历旧缓存；
-- `data/dedup/`（别名/指纹/判重日志）是框架账本，插件只可经 engine 写入，
+- `<data_root>/dedup/`（别名/指纹/判重日志）是框架账本，插件只可经 engine 写入，
   不要直接修改。
 
 ## 6. 日志前缀与网页面板行为
@@ -180,6 +205,10 @@ data/<名称>/
 面板推荐为自足的**单文件页面**（`<平台>/dashboard.html` + 读盘服务），
 不依赖 CDN：
 
+- 样式与主题脚本统一从框架引入：`/ui/assets/common.css`、`/ui/assets/common.js`
+  （明/暗主题、跟随系统、手动切换与响应式布局由框架负责）；
+- 顶栏使用 `<nav>` 占位 `__NAV__`，由 `Dashboard.page` 用
+  `monitor.templating.nav_html()` 注入（保证所有页面导航顺序与位置一致）；
 - `poll()` 轮询 `fetch('/ui/<名称>/stats')`（1s/3s/5s/10s/暂停）；
 - SSE 接 `EventSource('/ui/<名称>/api/events/stream')` 实时日志；
 - 账号按拼音排序（Intl zh 升序 + 数字开头排尾），昵称→个人主页蓝链；
@@ -203,10 +232,9 @@ platforms:
   <name>:
     enabled: true
     monitor:  {check_interval: 3}          # 抓取节奏
-    storage:  {cache_dir: ./data/<name>/cache,
-               max_per_user: 20,
+    storage:  {max_per_user: 20,           # cache_dir 缺省 = <data_root>/<name>/cache
                external_base_url: ...}
-    watchlist:{file: ./data/<name>/watchlist.json, ...}
+    watchlist:{...}                        # file 缺省 = <data_root>/<name>/watchlist.json
     temp_user_ids: []                       # 占位账号
 ```
 

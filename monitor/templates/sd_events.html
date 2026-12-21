@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwiftDedup · 信源面板</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="信源面板">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">信源面板</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+<h1>信源面板（判重 / 聚合） <span class="tstamp" id="tstamp">--:--:--</span></h1>
+<div style="margin-bottom:12px" id="hdr"></div>
+
+<div class="row">
+  <div class="panel">
+    <h2>总览</h2>
+    <dl class="kv" id="sys"></dl>
+  </div>
+  <div class="panel">
+    <h2>重要事件</h2>
+    <div id="events" class="maxbox"></div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>聚合账号（信源 / 聚合号发放）</h2>
+  <div class="maxbox table-wrap"><table id="src" class="wrap"><thead><tr>
+    <th>信源号</th><th>名称</th><th>账号</th><th>近3日聚合号</th>
+  </tr></thead><tbody></tbody></table></div>
+  <div class="mute" style="margin-top:6px">账号列 = 昵称 + UID；聚合号列 = 当日跨平台聚合帖编号（发放数）。</div>
+</div>
+
+<div class="panel">
+  <h2>实时日志（聚合判重 SSE）</h2>
+  <div class="ctl">
+    <button class="btn on" id="pause">暂停滚动</button>
+    <button class="btn" data-lv="DEBUG">DEBUG</button>
+    <button class="btn on" data-lv="INFO">INFO</button>
+    <button class="btn on" data-lv="WARNING">WARN</button>
+    <button class="btn on" data-lv="ERROR">ERROR</button>
+    <input id="q" placeholder="搜索关键字…">
+    <span class="pill" id="preset">显示 0 / 总 0</span>
+  </div>
+  <div class="live-log" id="log"></div>
+  <div class="mute" style="margin-top:6px">来源：/ui/sd/events（dedup ledger 实时流，默认展示 INFO 及以上）；各平台自身日志见各自面板。</div>
+</div>
+</main>
+<script>
+const PLATFORMS=__PLAT_BOOT__;
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const fmtCN = ts => { if(ts==null) return "—"; const d = new Date(ts*1000);
+  return `${d.getMonth()+1}月${d.getDate()}日 ${d.toTimeString().slice(0,5)}`; };
+
+const KIND_CN = {dup:'重复', duplicate:'重复', canonical:'主帖', exact:'精确命中',
+  near_miss:'近失', unclaimed:'未关联', released:'放行', mode:'模式',
+  seed_done:'播种完成', fingerprint:'指纹', known:'已见过', empty_text:'无文字',
+  skipped_lottery:'抽奖跳过', skipped_empty_forward:'空转发跳过'};
+const REASON_CN = {exact:'精确', fuzzy:'模糊', lottery:'抽奖', window:'时间窗', sync_burst:'同步兜底'};
+const KIND_LV = {canonical:'INFO', dup:'INFO', exact:'INFO', near_miss:'WARNING',
+  unclaimed:'INFO', released:'INFO', mode:'INFO', seed_done:'INFO', fingerprint:'DEBUG'};
+const MODE_CN2 = {shadow:'影子(观察)', enforce:'执行(强制)'};
+const DOT = {mode:'var(--cyan)', seed_done:'var(--green)', released:'var(--green)',
+  unclaimed:'var(--red)', near_miss:'var(--yellow)'};
+
+// —— 级别过滤（默认 INFO 及以上） ——
+const LV_ORDER = ["DEBUG","INFO","WARNING","ERROR"];
+let lvOn = {DEBUG:false, INFO:true, WARNING:true, ERROR:true};
+document.querySelectorAll('[data-lv]').forEach(b => b.onclick = () => {
+  lvOn[b.dataset.lv] = !lvOn[b.dataset.lv];
+  b.classList.toggle('on', lvOn[b.dataset.lv]);
+  render(false);
+});
+$('#pause').onclick = e => { paused = !paused; e.target.classList.toggle('on', !paused); };
+$('#q').oninput = e => { q = e.target.value; render(false); };
+
+// —— SSE 日志缓冲（3s 轮替推送最近 20 条，按 id 去重合并） ——
+let buf = [], total = 0, q = "", paused = false;
+const seen = new Set();
+const evId = ev => [ev.time, ev.kind || ev.lv, ev.platform, ev.pid, ev.uid, ev.sid,
+  ev.dup_of ? ev.dup_of.pid : '', ev.msg || ''].join('|');
+function pushEvent(ev){
+  if (ev.ev) ev = ev.ev;
+  const id = evId(ev);
+  if (seen.has(id)) return;
+  seen.add(id);
+  buf.push(ev); total++;
+  if (buf.length > 600){ const drop = buf.shift(); seen.delete(evId(drop)); }
+  if (!paused) render();
+}
+function line(ev){
+  const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
+  const t = ev.time ? new Date(ev.time*1000).toTimeString().slice(0,8) : (ev.t || '');
+  if (ev.msg !== undefined && ev.kind === undefined)
+    return `<div class="ll"><span class="t">${esc(t)}</span> | <span class="lv-${esc(lv)}">${(lv+"      ").slice(0,7)}</span> ${esc(ev.msg)}</div>`;
+  const parts = [];
+  if (ev.platform) parts.push(esc(ev.platform));
+  if (ev.pid) parts.push('pid=' + esc(ev.pid));
+  if (ev.uid != null) parts.push('user=' + esc(nickOf(ev.platform, ev.uid) || ev.uid));
+  if (ev.sid != null) parts.push('sid=' + esc(ev.sid));
+  if (ev.score != null) parts.push(Math.round(ev.score*100) + '%');
+  if (ev.mode) parts.push('模式 ' + esc(MODE_CN2[ev.mode] || ev.mode));
+  if (ev.reason) parts.push(esc(REASON_CN[ev.reason] || ev.reason));
+  if (ev.counts) parts.push(Object.entries(ev.counts).map(([k,v])=>esc(k)+'×'+v).join(' '));
+  if (ev.dup_of) parts.push('→ ' + esc(ev.dup_of.platform || '') + ':' + esc(ev.dup_of.pid || ''));
+  const kc = `<span class="k">${esc(KIND_CN[ev.kind] || ev.kind || '·')}</span>`;
+  return `<div class="ll"><span class="t">${esc(t)}</span> | <span class="lv-${esc(lv)}">${(lv+"      ").slice(0,7)}</span> ${kc} ${esc(parts.join('  '))}</div>`;
+}
+function render(stick = true){
+  const k = (q || "").toLowerCase();
+  const rows = buf.filter(ev => {
+    const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
+    if (!lvOn[lv]) return false;
+    if (!k) return true;
+    const txt = (ev.msg || '') + ' ' + (ev.pid || '') + ' ' + (ev.platform || '') + ' '
+    + (ev.text || '') + ' ' + (KIND_CN[ev.kind] || '');
+    return txt.toLowerCase().includes(k);
+  }).slice(-300);
+  $('#log').innerHTML = rows.slice().reverse().map(line).join('');
+  const el = $('#log');
+  if (stick) el.scrollTop = 0;
+  $('#preset').textContent = `显示 ${el.childElementCount} / 总 ${total}`;
+}
+const es = new EventSource('/ui/sd/events');
+es.onopen  = () => $('#preset').classList.add('badge');
+es.onerror = () => $('#preset').classList.remove('badge');
+es.onmessage = e => {
+  try{ (JSON.parse(e.data).events || []).forEach(pushEvent); }catch(_){}
+};
+
+// —— 轮询 /ui/sd/stats：总览 + 重要事件 + 聚合账号 ——
+let pollMs = 3000, pollTimer = null, nick = {};
+const nickOf = (p, u) => ((nick[p] || {})[String(u)]) || '';
+function pollBtns(){
+  return [1000,3000,5000,10000,0].map(ms =>
+    '<span class="btn ' + (pollMs === ms ? 'on' : '') + '" data-ms="' + ms + '">' +
+    (ms ? (ms/1000) + 's' : '暂停') + '</span>').join('');
+}
+function setPoll(ms){
+  pollMs = ms;
+  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+  if (ms) pollTimer = setInterval(poll, ms);
+  $('#hdr').innerHTML = '<span class="pill">刷新</span> ' + pollBtns();
+  document.querySelectorAll('#hdr [data-ms]').forEach(x =>
+    x.classList.toggle('on', Number(x.dataset.ms) === pollMs));
+}
+$('#hdr').addEventListener('click', e => {
+  const b = e.target.closest('[data-ms]');
+  if (b) setPoll(Number(b.dataset.ms));
+});
+function setHTML(el, html){ if (el.__h !== html){ el.__h = html; el.innerHTML = html; } }
+
+async function poll(){
+  try{
+    const d = await (await fetch('/ui/sd/stats')).json();
+    const eng = d.engine || {};
+    $('#tstamp').textContent = new Date().toTimeString().slice(0,8);
+    // —— 总览 ——
+    const today = new Date();
+    const ymd = today.getFullYear() + String(today.getMonth()+1).padStart(2,'0') +
+                String(today.getDate()).padStart(2,'0');
+    const issued = (d.sources || []).reduce((acc, s) => {
+      const c = s.counters || {};
+      return acc + Object.entries(c).reduce((a, [k, v]) => a + (k === ymd ? v : 0), 0);
+    }, 0);
+    const linked = (d.sources || []).reduce((acc, s) => {
+      const a = s.accounts || {};
+      return acc + PLATFORMS.reduce((m, [p]) => m + ((a[p] || []).length || 0), 0);
+    }, 0);
+    const un = d.unclaimed || {};
+    const seed = d.seed || {};
+    const seedTxt = seed.done ? '<span class="fresh">完成</span>' :
+      PLATFORMS.map(([p, label]) => esc(label) + ' ' + ((seed.counts||{})[p] || 0)).join(' / ');
+    setHTML($('#sys'),
+      `<dt>模糊阈值 / 时间窗</dt><dd>${eng.fuzzy_threshold == null ? '—' : eng.fuzzy_threshold} / ${eng.window_hours == null ? '—' : eng.window_hours}h</dd>`+
+      `<dt>播种</dt><dd>${seedTxt}</dd>`+
+      `<dt>信源 / 已关联账号</dt><dd>${(d.sources || []).length} / ${linked}</dd>`+
+      `<dt>待认领（捕捉未关联）</dt><dd class="${PLATFORMS.some(([p]) => ((un[p]||[]).length) > 0) ? 'warn' : 'dim'}">${PLATFORMS.map(([p, label]) => esc(label) + ' ' + ((un[p]||[]).length)).join(' · ')}</dd>`+
+      `<dt>今日聚合号发放</dt><dd class="${issued ? 'fresh' : 'dim'}">${issued}</dd>`);
+    // —— 重要事件 ——
+    const imp = (d.recent_log || []).filter(ev => {
+      const lv = ev.lv || KIND_LV[ev.kind] || 'INFO';
+      return ['mode','seed_done','unclaimed','released','near_miss'].includes(ev.kind) ||
+             lv === 'WARNING' || lv === 'ERROR';
+    }).slice(0, 12);
+    setHTML($('#events'), imp.map(ev => {
+      const t = ev.time ? new Date(ev.time*1000).toTimeString().slice(0,5) : '';
+      const txt = ev.msg !== undefined && ev.kind === undefined
+        ? esc(ev.msg)
+        : esc((KIND_CN[ev.kind] || ev.kind || '·') +
+            (ev.platform ? ' · ' + ev.platform : '') +
+            (ev.pid ? ' · ' + ev.pid : '') +
+            (ev.sid != null ? ' · sid=' + ev.sid : '') +
+            (ev.mode ? ' → ' + (MODE_CN2[ev.mode] || ev.mode) : '') +
+            (ev.counts ? ' · ' + Object.entries(ev.counts).map(([k,v])=>k+'×'+v).join(' ') : ''));
+      return `<div class="event"><span class="e-time">${esc(t)}</span>` +
+        `<span class="e-dot" style="background:${DOT[ev.kind] || 'var(--accent)'}"></span>` +
+        `<span>${txt}</span></div>`;
+    }).join(''));
+    // —— 聚合账号表 ——
+    const nickName = (plat, uid) => ((nick[plat] || {})[String(uid)]) || '';
+    setHTML($('#src tbody'), (d.sources || []).map(s => {
+      const a = s.accounts || {};
+      const acc = PLATFORMS.map(([p]) => {
+        const us = (a[p] || []);
+        return us.length
+          ? us.map(uid => `<span class="acct">${esc(nickName(p, uid))} <span class="dim">${esc(uid)}</span></span>`).join('')
+          : '<span class="dim">—</span>';
+      }).join(' ');
+      const cnt = Object.entries(s.counters || {}).sort((x, y) => y[0].localeCompare(x[0]))
+        .slice(0, 3).map(([k, v]) =>
+          `${esc(String(k).slice(6,8).replace(/^0/, ''))}日 ${v}`).join(' · ') || '—';
+      return `<tr><td class="num">${esc(s.sid3 || s.sid)}</td><td>${esc(s.name || '')}</td>` +
+             `<td>${acc}</td><td class="num">${cnt}</td></tr>`;
+    }).join('') || '<tr><td colspan="4" class="dim">尚无信源</td></tr>');
+  }catch(e){
+    $('#tstamp').textContent = '⚠️ 拉取失败';
+  }
+}
+fetch('/api/sd/nicknames').then(r => r.json()).then(d => { nick = d; poll(); }).catch(poll);
+setPoll(3000);
+</script>
+</body>
+</html>

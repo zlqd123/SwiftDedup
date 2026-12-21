@@ -1,0 +1,37 @@
+# 工程配置：项目元数据 + 工具链（ruff / pytest）
+# 运行依赖仍以 requirements.txt（直接依赖）/ requirements.lock（可复现）为唯一口径，
+# 避免与 [project] 里的列表形成第二份会漂移的清单。
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swiftdedup"
+version = "0.1.0"
+description = "多源聚合监控 + 极速去重的可插拔框架"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+authors = [{ name = "zlqd123" }]
+
+[tool.setuptools]
+py-modules = ["main", "notification"]
+
+[tool.setuptools.packages.find]
+include = ["monitor*"]
+
+[tool.setuptools.package-data]
+# 页面模板是包数据（不参与导入），安装后必须随 wheel 一起分发
+monitor = ["templates/*.html", "templates/*.css"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SwiftDedup · 登录扫码</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="登录扫码">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">登录扫码</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="page-head">
+    <h1>登录扫码</h1>
+    <p>启动后若平台未登录，这里会出现二维码，用对应 APP 直接扫码即可；二维码过期点「重新获取二维码」。已登录的平台会自动显示「已登录」。</p>
+  </div>
+  <div class="grid" id="cards"></div>
+</main>
+<script>
+const PS = __PS__;
+const CACHE = {};
+const esc = s => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function card(p, name) {
+  const st = (window.S || {})[p] || {};
+  const sig = [st.state || "", st.message || "", st.qr ? "1" : "0", st.qr_v || ""].join("|");
+  if (CACHE[p] && CACHE[p].sig === sig) return CACHE[p].html;
+  const cls = st.state === "logged_in" ? "ok" : (st.state === "failed" ? "bad" : "wait");
+  const img = st.qr
+    ? `<img class="qr" src="/data/login/qrcode/${p}?v=${esc(st.qr_v)}" width="220" alt="${esc(name)}登录二维码" onerror="this.style.display='none'">`
+    : `<div class="mute">（暂无二维码，等待平台登录流程…）</div>`;
+  const html =
+    `<div class="tile"><h3>${esc(name)}</h3>` +
+    `<div><span class="pill ${cls}">${esc(st.state || "idle")}</span> ` +
+    `<span class="mute">${esc(st.message || "")}</span></div>` +
+    `<div>${img}</div>` +
+    `<div class="tile-actions">` +
+    `<button type="button" onclick="relogin('${p}')">重新获取二维码</button>` +
+    `<a class="pill" href="/data/login/qrcode/${p}" target="_blank" rel="noopener">二维码原图</a>` +
+    `<a class="pill" href="/data/login/qrcode/${p}_debug" target="_blank" rel="noopener">调试截图</a>` +
+    `</div></div>`;
+  CACHE[p] = { sig, html };
+  return html;
+}
+
+async function relogin(p) {
+  await fetch(`/api/login/${p}`, { method: "POST" });
+  setTimeout(load, 1500);
+}
+
+async function load() {
+  try {
+    const d = await (await fetch("/api/login/status")).json();
+    window.S = d;
+    document.getElementById("cards").innerHTML = PS.map(p => card(p[0], p[1])).join("");
+  } catch (e) { /* 服务重启间隙忽略，下一轮继续 */ }
+}
+
+load();
+setInterval(load, 3000);
+</script>
+</body>
+</html>

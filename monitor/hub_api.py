@@ -17,6 +17,8 @@ from typing import Optional
 from aiohttp import web
 from loguru import logger
 
+from . import templating as _tpl
+
 
 class HubAPIServer:
     """统一 HTTP 出口"""
@@ -35,6 +37,11 @@ class HubAPIServer:
         self.services = []      # [PlatformBackend]，由 main 注册
         self.registrars = []    # 额外路由注册方（如 SDHub），回调 fn(app)
         self._log_silencer = config.logging.get('console_level', 'INFO') != 'DEBUG'
+        self._ui_assets = {
+            'common.css': 'text/css',
+            'common.js': 'application/javascript',
+            'logo.png': 'image/png',
+        }
 
     def add_service(self, service):
         """service 需提供 .api（APIServer 实例，有 register_routes(app)）
@@ -49,6 +56,8 @@ class HubAPIServer:
         self.app = web.Application(middlewares=[self._log_middleware])
         self.app.router.add_get('/health', self.health_check)
         self.app.router.add_get('/', self.index_page)
+        # 共享主题样式/脚本：控制台与各平台面板共用同一份资源
+        self.app.router.add_get('/ui/assets/{name}', self.ui_asset)
         # 注：/ui/ 门户由 monitor.console.Console 注册（避免重复路由）
         for svc in self.services:
             svc.api.register_routes(self.app)
@@ -145,6 +154,21 @@ class HubAPIServer:
         return resp
 
     # ---------- 页面 ----------
+
+    async def ui_asset(self, request):
+        """共享主题资源（仅白名单内文件名，避免目录穿越）"""
+        name = request.match_info.get('name', '')
+        ctype = self._ui_assets.get(name)
+        path = _tpl.TEMPLATES_DIR / name if ctype else None
+        if path is None or not path.is_file():
+            return web.Response(status=404, text='not found')
+        headers = {'Cache-Control': 'no-cache'}
+        if ctype.startswith('text/') or ctype == 'application/javascript':
+            return web.Response(text=path.read_text(encoding='utf-8'),
+                                content_type=ctype, charset='utf-8',
+                                headers=headers)
+        return web.Response(body=path.read_bytes(), content_type=ctype,
+                            headers=headers)
 
     async def health_check(self, request):
         out = {'status': 'ok', 'timestamp': datetime.now().isoformat()}

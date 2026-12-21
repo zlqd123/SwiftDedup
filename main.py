@@ -7,7 +7,7 @@
     HubBrowser      一个 Playwright + 一个持久化 context（全平台共用登录 profile）
     各平台 Service  每平台一个监控页（由 platform/ 插件提供），转换成标准 Post
     HubAPIServer    一个 HTTP 端口承载全部平台路由（/{platform}/api/...、/{platform}/rss/{id}）
-    Maintenance     全网统一每日维护重启（窗口摇号 + 全平台投票）
+    Maintenance     每日维护重启（uptime 判定 + 避开整/半点 + 全平台投票）
     sources.yaml    信源映射（Phase 2：跨平台竞速去重，先落位不生效）
 
 每个平台可在 config.yaml 的 platforms.<name>.enabled 单独开关；平台代码
@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from loguru import logger
 
+from monitor.cleanup import CleanupScheduler
 from monitor.hub_config import HubConfig, PlatformConfig
 from monitor.hub_browser import HubBrowser
 from monitor.hub_api import HubAPIServer
@@ -52,31 +53,31 @@ STOP_TIMEOUT = 12
 
 # 进程级崩溃日志：hub.log 管不到的地方（未捕获异常/硬崩溃）统一落到这里。
 # 控制台照常输出，不受影响；文件只追加，按大小轮转避免无限膨胀。
-CRASH_LOG = Path(__file__).resolve().parent / "data" / "logs" / "crash.log"
 CRASH_LOG_MAX_BYTES = 2 * 1024 * 1024   # 超过 2MB 轮转为 crash.log.1
 
 
-def _install_crash_hooks() -> None:
-    """把 hub.log 覆盖不到的进程级死亡全部留档到 crash.log。
+def _install_crash_hooks(data_root: Path) -> None:
+    """把 hub.log 覆盖不到的进程级死亡全部留档到 <data_root>/logs/crash.log。
 
     覆盖三类死亡：
     1. 主线程未捕获异常（traceback 默认打到 stderr，窗口一关就没了）
     2. 子线程未捕获异常（threading 默认只打到 stderr，同样会丢）
     3. 硬崩溃（faulthandler：段错误/abort/被强杀时 dump 所有线程栈）
     """
+    crash_log = Path(data_root) / "logs" / "crash.log"
     try:
-        CRASH_LOG.parent.mkdir(parents=True, exist_ok=True)
-        if CRASH_LOG.exists() and CRASH_LOG.stat().st_size > CRASH_LOG_MAX_BYTES:
-            crash_prev = CRASH_LOG.with_suffix(".log.1")
+        crash_log.parent.mkdir(parents=True, exist_ok=True)
+        if crash_log.exists() and crash_log.stat().st_size > CRASH_LOG_MAX_BYTES:
+            crash_prev = crash_log.with_suffix(".log.1")
             if crash_prev.exists():
                 crash_prev.unlink()
-            CRASH_LOG.rename(crash_prev)
+            crash_log.rename(crash_prev)
     except Exception:
         pass  # 轮转失败不拦截启动，crash.log 大点也能用
 
     def _append(text: str) -> None:
         try:
-            with open(CRASH_LOG, "a", encoding="utf-8", errors="replace") as f:
+            with open(crash_log, "a", encoding="utf-8", errors="replace") as f:
                 f.write(text)
         except Exception:
             pass  # 崩溃路径上写日志失败只能放弃，绝不再抛
@@ -122,7 +123,7 @@ def _install_crash_hooks() -> None:
 
     # 3. 硬崩溃（段错误/abort）：无法格式化，只能 dump 原生栈
     try:
-        fh = open(CRASH_LOG, "a", encoding="utf-8", errors="replace")
+        fh = open(crash_log, "a", encoding="utf-8", errors="replace")
         faulthandler.enable(fh)
         # 不 close：faulthandler 需要句柄在进程生命周期内保持可用
     except Exception:
@@ -138,6 +139,7 @@ class SwiftDedupApp:
         self.hub_browser: Optional[HubBrowser] = None
         self.api: Optional[HubAPIServer] = None
         self.scheduler: Optional[MaintenanceScheduler] = None
+        self.cleanup: Optional[CleanupScheduler] = None
         self.services: Dict[str, object] = {}
         # Phase 2 — 信源判重
         self.registry = None
@@ -329,7 +331,8 @@ class SwiftDedupApp:
         logger.remove()
         logger.add(sys.stdout, level=log_cfg.get('console_level', 'INFO'), colorize=True,
                    format=_fmt_console)
-        log_file = Path(log_cfg.get('file', './data/logs/hub.log'))
+        log_file = Path(log_cfg.get('file')
+                        or self.config.data_root / 'logs' / 'hub.log')
         log_file.parent.mkdir(parents=True, exist_ok=True)
         logger.add(log_file, level=log_cfg.get('file_level', 'DEBUG'), encoding="utf-8",
                    format=_fmt_file,
@@ -367,6 +370,10 @@ class SwiftDedupApp:
         self._install_console_close_handler()
         await self._wait_port_free()
 
+        # 0.1 统一清理调度：启动期任务必须先跑（判重指纹裁剪要在账本加载之前）
+        self.cleanup = CleanupScheduler(self.config)
+        await self.cleanup.run_startup()
+
         # 0.5 平台插件目录自动检测：存在 platform/ 即注册其中的平台
         from monitor.core.platform import load_plugins, names as plat_names
         load_plugins(Path(__file__).parent / 'platform')
@@ -399,7 +406,7 @@ class SwiftDedupApp:
             # 2. Phase 2 — 判重引擎（服务前建好，落盘回调即可用）
             dd = self.config.dedup
             if bool(dd.get('enabled', True)):
-                dedup_dir = dd.get('data_dir', './data/dedup')
+                dedup_dir = dd.get('data_dir') or str(self.config.data_root / 'dedup')
                 from monitor.dedup.registry import SourceRegistry
                 from monitor.dedup.ledger import Ledger
                 from monitor.dedup.engine import DedupEngine
@@ -441,6 +448,9 @@ class SwiftDedupApp:
             self.console.services = self.services
             self.api.add_registrar(self.console.register)
             await self.api.start()
+            # 平台清理任务登记（实现留在插件，调度统一在 monitor/cleanup.py）
+            for svc in self.services.values():
+                self.cleanup.register_service(svc)
             self.console.open_browser()      # 启动后自动打开控制台
 
             # 5. 平台"登录"阶段（此时控制台已上线，可网页扫码/重试）
@@ -472,13 +482,15 @@ class SwiftDedupApp:
             if self.sdhub and self.sdhub.seeder:
                 self._seed_task = asyncio.create_task(self._run_seed())
 
-            # 6. 维护调度（全浏览器共用一份摇号计划，全平台投票）
+            # 6. 维护调度（uptime 判定 + 避开整/半点 + 全平台投票）
             backends = {name: svc.bm for name, svc in self.services.items()
                         if svc.bm is not None}
             self.scheduler = MaintenanceScheduler(self.config, backends, self.hub_browser)
             if self.scheduler._enabled:
                 logger.info(f"🗓 每日维护重启已启用 "
-                            f"(窗口 {self.scheduler._window_start}:00-{self.scheduler._window_end}:00)")
+                            f"(uptime≥{self.scheduler._min_uptime_hours:g}h, "
+                            f"避开整/半点±{self.scheduler._guard_minutes}min, "
+                            f"关停后随机 {self.scheduler._delay_min:g}~{self.scheduler._delay_max:g}min 重启)")
 
             # 7. 主循环：1 秒粒度（Ctrl+C 后 1s 内进入收尾，不再等 20s）；
             #    维持 20s 一次维护 tick，并周期落盘账本 / 冲未关联批量日志
@@ -491,6 +503,8 @@ class SwiftDedupApp:
                         last_maint = now
                         if self.scheduler:
                             await self.scheduler.tick()
+                    if self.cleanup:
+                        await self.cleanup.tick()
                     if self.ledger:
                         self.ledger.flush()
                     if self.engine:
@@ -577,9 +591,10 @@ async def main():
     # 所有相对路径（./data/...、sources.yaml、config.yaml）统一锚定到项目根：
     # 无论从哪个目录启动，都落到同一套数据目录
     os.chdir(Path(__file__).resolve().parent)
+    app = SwiftDedupApp("config.yaml")
     # 崩溃钩子要在一切业务之前装好：晚了就抓不到启动阶段的死亡
-    _install_crash_hooks()
-    await SwiftDedupApp("config.yaml").start()
+    _install_crash_hooks(app.config.data_root)
+    await app.start()
 
 
 if __name__ == "__main__":

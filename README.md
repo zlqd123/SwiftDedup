@@ -3,21 +3,60 @@
 多源聚合监控 + 极速去重的可插拔框架：各内容平台由 `platform/` 目录下的
 **平台插件**接入，框架自身不含任何具体平台知识。
 
+## 安装与配置
+
+支持 Python 3.11–3.14，CI 在 Windows 与 Linux 上验证。以下命令从仓库根目录执行；
+核心测试可以直接在未安装平台插件的干净 checkout 中运行。
+
+Windows PowerShell：
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python -m pip install --require-hashes -r requirements.lock
+if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+.\.venv\Scripts\python -m playwright install chromium
+```
+
+Linux（浏览器系统依赖命令适用于受 Playwright 支持的发行版）：
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements.lock
+cp -n config.example.yaml config.yaml
+.venv/bin/python -m playwright install --with-deps chromium
+```
+
+已有用户配置时保留原文件，按 [配置示例](<config.example.yaml>) 补充需要的字段。
+在配置中设置 `api.host`、`api.port`（默认 28801）以及需要的平台插件配置，
+再使用虚拟环境中的 Python 执行 `python main.py`。运行数据默认写在 `./data`；
+要让数据与源码树分开，设置 `data_root`（或环境变量 `SWIFTDEDUP_DATA`），
+浏览器登录态、日志、判重账本与各平台缓存都会跟着它走。浏览器安装步骤准备所需内核，
+Linux 的 `--with-deps` 还会安装系统库；
+核心单元测试无需浏览器安装、登录、应用进程或平台插件。
+
 ## 架构
 
 ```
 SwiftDedup/
 ├── main.py                # 编排入口：插件发现 → 共享浏览器 → 平台服务 → 控制台/API
+├── notification.py        # 公共 API：桌面通知（平台插件可调用）
 ├── monitor/
 │   ├── core/platform.py   # 平台插件注册表 + 目录自动发现
 │   ├── dedup/             # 判重引擎：指纹 / 多池竞速 / 信源注册表 / 播种器
 │   ├── console.py         # 网页控制台：门户 / 登录 / 配置 / 操作账号
 │   ├── sd_api.py          # 聚合管理：信源管理面板 / 事件页 / 订阅流 / 账本查询
 │   ├── hub_api.py         # 平台路由统一挂载（add_service/add_registrar）
-│   └── hub_browser.py     # 全插件共享的 Playwright 底层
+│   ├── hub_browser.py     # 全插件共享的 Playwright 底层
+│   ├── hub_config.py      # 配置读取 + data_root（运行数据根目录）
+│   ├── maintenance.py     # 每日维护重启（uptime 判定 + 全平台投票）
+│   ├── cleanup.py         # 统一清理调度（缓存/指纹/日志保留期）
+│   ├── templating.py      # 页面模板加载
+│   └── templates/         # 框架页面模板（HTML/CSS，作为包数据分发）
 ├── platform/              # 平台插件安装位（git clone 各平台插件仓库到此）
-├── config.yaml            # 用户配置（不入库）
-└── data/                  # 运行数据（不入库）
+├── tests/                 # 核心回归（unittest discovery）
+├── docs/                  # 平台插件开发指南
+├── config.example.yaml    # 配置示例（config.yaml 不入库）
+└── data/                  # 运行数据（不入库；可用 data_root 移到源码树之外）
 ```
 
 ## 平台插件接入
@@ -33,12 +72,15 @@ SwiftDedup/
 - 展示钩子：`display_text` / `forward_note` / `image_urls` / `post_link`
 - 播种钩子：`iter_seed_cache`
 
+插件还可调用框架的公共 API：`from notification import notify_login_needed`
+（扫码登录提醒；`qr_path` 传本平台二维码路径，`app_name` 可选）。
+
 **想接入一个新平台？** 全部契约、生命周期、钩子语义、数据布局与操作
 清单见 [`docs/platform-dev.md`](docs/platform-dev.md)（平台插件开发指南）。
 
 ## 端点总表
 
-默认端口见 `config.yaml` 的 `port`（示例 `28801`）。`/data/*` 都是只读查询，
+默认端口见用户配置的 `api.port`（示例 `28801`）。`/data/*` 都是只读查询，
 `/api/*` 是管理动作，`/ui/*` 是网页面板。
 
 ### 网页面板
@@ -83,7 +125,7 @@ SwiftDedup/
 |---|---|---|
 | `/data/sd/sources` | GET | 信源列表（含各池计数、账号/待认领） |
 | `/data/sd/source/{sid}` | GET | 单个信源详情 |
-| `/data/sd/source/{sid}/posts?limit=&before=` | GET | 信源帖子流（canonical + 已放行别名，按发布时间倒序，可翻页） |
+| `/data/sd/source/{sid}/posts?limit=&before=&before_pid=&before_platform=` | GET | 信源帖子流（canonical + 已放行别名，按发布时间、帖子 id、平台倒序，可翻页） |
 | `/data/sd/post/{aid}` | GET | 聚合号反查（一帖多聚合号均可命中），含全部重复侧别名 |
 | `/data/sd/alias/{平台}/{帖子id}` | GET | 帖子别名反查（canonical / alias / 聚合号） |
 | `/data/sd/alias/user/{平台}/{uid}` | GET | 某账号的聚合汇总 |
@@ -91,7 +133,12 @@ SwiftDedup/
 | `/atom/sd/{sid}?limit=` | GET | 信源订阅流 Atom |
 
 订阅流构成 = 该池 canonical 领号帖 + 手动放行(released)的重复帖；
-信源关掉判重（`dedup: false`）即不产账本、流为空。
+信源关掉判重（`dedup: false`）后新帖不产账本；已存在的历史记录仍可查询。
+
+帖子流返回 `next_before`、`next_before_pid`、`next_before_platform`，下一页依次传回
+`before`、`before_pid`、`before_platform`；三个字段取自同一页最后一条记录，才能覆盖跨平台
+同秒、同帖子 id 的边界。空页返回空游标。旧客户端省略 `before_platform` 时保留时间与 id
+的双字段语义；仅传 `before` 则严格查询该时间之前的帖子，同秒边界可能被跳过。
 
 ### 聚合管理（api）
 
@@ -129,13 +176,80 @@ SwiftDedup/
 
 ## 判重
 
-指纹只比文字（含标题与引用原帖）：逐字哈希级 + 4字符 n-gram 包含率模糊级，
-其中指纹账本写 `/data/dedup/`。注册表内每个信源可独立控制判重：`dedup: false`
+指纹只比文字（含标题与引用原帖）：逐字哈希级 + 4 字符 n-gram 包含率模糊级。
+模糊比对要求两侧各有至少 5 个不同的 4 字符片段，避免短语或重复片段误吞长文；
+短文仍可通过逐字哈希判重。模糊包含率默认阈值为 0.60，候选发布时间差的绝对值
+需在 `dedup.window_hours` 内（默认 1 小时）；同池逐字匹配不受时间窗限制。
+
+同步突发兜底 `sync_burst` 使用 `dedup.sync_burst_window`（默认 60 秒，≤0 关闭）。
+它按平台分别统计同池窗口内已接收的唯一新帖，包含 canonical 和 duplicate，同帖重抓
+不重复计数；加入当前帖后，当前平台计数须与各个其它平台的非零计数分别相等，
+才可指向其它平台的 canonical。候选同时满足发布时间差绝对值 ≤ 窗口，且按接收时
+单调时钟计算的存活时间 ≤ 窗口，因此乱序到达仍可匹配，过期记录不参与兜底。
+
+指纹账本写入 `<data_root>/dedup/`（默认 `./data/dedup/`）。注册表内每个信源可独立控制判重：`dedup: false`
 关闭该池判重（不比对、不领聚合号），或在管理面板信源卡用「去重」开关热切。
 （历史 shadow/enforce 双模式已移除，信源级开关是唯一控制。）
 
-回归基准：判重语料回归随平台插件仓库提供（`platform/tools/verify_corpus.py`，
-基准 canonical 61 / duplicate 22，见插件仓 README）。
+面向真实平台的语料与兼容性验证由各插件仓库提供，运行方式见插件文档。
+
+## 运行数据与清理
+
+运行数据默认在 `./data`（`data_root` 可改），保留期统一由
+`monitor/cleanup.py` 调度，配置见 `maintenance.cleanup` 与各平台的
+`monitor.cleanup_interval_hours`：微博缓存图片 14 天/文本 28 天、
+B 站缓存文本 28 天（每用户最多 20 条）、原始响应归档 7 天、日志 7 天、
+判重指纹 365 天、浏览器可丢弃缓存 30 天。判重别名账本永久保留。
+
+## 测试与依赖锁
+
+使用虚拟环境中的 Python（Windows 可把下面的 `python` 换为 `.\.venv\Scripts\python`，
+Linux 换为 `.venv/bin/python`），检查语法并通过标准库 unittest discovery 执行全部核心回归：
+
+```sh
+python -m compileall -q main.py notification.py monitor tests
+python -m unittest discover -s tests -p "test_*.py" -v
+python tests/test_fixes.py
+```
+
+最后一条保留原回归脚本入口；完整回归使用 discovery 命令。核心测试注册测试用 stub 平台，
+每个用例隔离并恢复全局平台注册表与显示名称，安装可选插件不会改变核心测试语义。
+旧回归中的真实插件历史学习、视频解析用例归入独立的可选集成测试，默认显示为 skip。
+安装对应插件及其依赖后，可显式启用（仅调用历史数据处理和解析函数，不启动浏览器）：
+
+```powershell
+$env:SWIFTDEDUP_PLUGIN_TESTS = "1"
+python -m unittest tests.test_fixes.OptionalPluginIntegrationTests -v
+Remove-Item Env:SWIFTDEDUP_PLUGIN_TESTS
+```
+
+```sh
+SWIFTDEDUP_PLUGIN_TESTS=1 python -m unittest tests.test_fixes.OptionalPluginIntegrationTests -v
+```
+
+没有插件仓库时，这两项仍会明确跳过；启用且存在插件时，导入或断言失败会使测试失败。
+真实插件测试同时隔离注册表与插件模块缓存，避免影响后续核心测试。
+
+工程配置（项目元数据、ruff/pytest 工具配置）在 [pyproject.toml](<pyproject.toml>)；
+[requirements.txt](<requirements.txt>) 保留直接依赖的兼容范围，仍支持原有
+`python -m pip install -r requirements.txt` 安装方式；需要可复现环境时使用
+[requirements.lock](<requirements.lock>)，其中固定全部传递依赖、平台条件与发行包 SHA-256。
+[CI](<.github/workflows/tests.yml>) 仅从锁文件安装，在 Windows/Linux、Python 3.11–3.14
+执行语法检查和全部核心回归，并在 Windows 显式检查 GBK 输出。
+
+锁文件由 uv 0.12.5 从直接依赖真实解析生成，更新依赖后重新生成并验证（uv 仅为维护工具，
+不新增运行或测试依赖）：
+
+```sh
+python -m pip install uv==0.12.5
+uv pip compile requirements.txt --python-version 3.11 --universal --generate-hashes --output-file requirements.lock
+python -m pip install --require-hashes -r requirements.lock
+python -m pip check
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+`--universal` 保留跨系统和 Python 版本需要的条件依赖；更新锁后应检查差异并让 CI 矩阵通过。
+浏览器二进制由已锁定版本的 Playwright 安装，系统库仍由操作系统提供。
 
 ## License
 

@@ -2,6 +2,11 @@
 # 平台专属小节写法见 platform/ 内各平台的 README；
 # 复制本文件为 config.yaml 后按需修改。
 
+# 运行数据根目录（默认 ./data）：浏览器登录态、日志、判重账本、各平台
+# 缓存/名单/二维码的默认位置都从它派生。想和源码树分开就把这里指到别处，
+# 也可以临时用环境变量 SWIFTDEDUP_DATA 覆盖。
+data_root: ./data
+
 api:
   host: 0.0.0.0
   port: 28801
@@ -12,21 +17,32 @@ api:
 browser:
   channel: chromium-headless-shell     # chromium / chromium-headless-shell
   viewport: {width: 1280, height: 720}
-  user_data_dir: ./data/browser_profile
+  # user_data_dir: ./data/browser_profile   # 缺省 = <data_root>/browser_profile
 
 logging:
   console_level: INFO
   file_level: DEBUG
   dashboard_level: INFO
-  file: ./data/logs/hub.log
+  # file: ./data/logs/hub.log               # 缺省 = <data_root>/logs/hub.log
   backup_days: 7
 
 maintenance:
+  # 统一清理调度（monitor/cleanup.py）：启动期裁指纹/清浏览器缓存，
+  # 运行期按各平台间隔清理过期缓存
+  cleanup:
+    enabled: true
+    browser_cache_days: 30    # 浏览器可丢弃缓存保留天数（0=不清）
+    dedup_fpr_days: 365       # 判重指纹保留天数（0=不裁）
+    dedup_log_days: 30        # 轮转日志 dedup_log.jsonl.1 保留天数
   browser_restart:
     enabled: true
-    window_start: 13
-    window_end: 15
-    guard_minutes: 5
+    # 随机维护重启：uptime 满 min_uptime_hours 且避开整/半点±guard_minutes 时
+    # 关闭浏览器，随机等 restart_delay_min~max 分钟后重启
+    # 三项均可在网页配置页 /ui/ 热改，保存即生效（无需重启进程）
+    min_uptime_hours: 4
+    guard_minutes: 10
+    restart_delay_min: 2
+    restart_delay_max: 5
 
 development: false
 
@@ -39,7 +55,7 @@ dedup:
                           # 后到平台按重复处理（应对多平台同视频不同文案；0=关闭）
   tail_note: true
   sources_file: sources.yaml
-  data_dir: ./data/dedup
+  # data_dir: ./data/dedup                # 缺省 = <data_root>/dedup
   # 历史播种（可选）：把旧监控缓存提炼成指纹，只学习不推送
   # seeds:
   # - platform: <平台名>
@@ -50,8 +66,10 @@ platforms:
   # <平台名>:
   #   enabled: true
   #   monitor: {check_interval: 3}
-  #   storage: {cache_dir: ./data/<平台名>/cache}
-  #   watchlist: {file: ./data/<平台名>/watchlist.json}
+  #   storage: {}        # cache_dir 缺省 = <data_root>/<平台名>/cache
+  #   watchlist: {}      # file 缺省 = <data_root>/<平台名>/watchlist.json
+  # 平台专属内容过滤（示例：B站正文模板尾巴清理，默认关闭）：
+  #   content_filter: {enabled: true, history_limit: 50, repeat_threshold: 2}
   # weibo 专属调试开关（monitor 小节）：
   #   archive_other: true   # 归档全部 xhr/fetch 响应到 data/weibo/responses/
   #                          # （默认仅归档关键接口：feed/push_count/log 等）

@@ -17,6 +17,7 @@ from ..core.platform import attr as _plat_attr
 FUZZY_THRESHOLD = 0.60
 NEAR_MISS_LOW = 0.40
 NGRAM_N = 4
+MIN_FUZZY_GRAMS = 5  # 双方至少 5 个不同的 4 字符片段；短文仍可逐字判重
 
 # ---------- 归一化 ----------
 
@@ -118,8 +119,12 @@ def ngram_bags(normalized: str):
 
 
 def containment(bag_a: Counter, bag_b: Counter) -> float:
-    """包含率 |A∩B| / min(|A|,|B|)；双方都要有值"""
-    if not bag_a or not bag_b:
+    """包含率 |A∩B| / min(|A|,|B|)；有效片段太少时不作模糊比对。
+
+    在相似度入口校验，旧 JSONL 中已有的短文指纹同样受到保护。
+    逐字哈希判重不受此下限影响。
+    """
+    if min(len(bag_a or {}), len(bag_b or {})) < MIN_FUZZY_GRAMS:
         return 0.0
     inter = sum((bag_a & bag_b).values())
     return inter / max(1, min(sum(bag_a.values()), sum(bag_b.values())))

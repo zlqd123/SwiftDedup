@@ -14,12 +14,14 @@ PlatformConfig 把 hub 配置与 platforms.<name> 小节合并成同样的接口
 - get(key) 先查平台小节、再回退 hub 根层（兼容平台插件把配置
   config.get('maintenance') 直读的旧用法）。
 
-data 布局（全新生成）：
-    data/browser_profile/          全平台共用登录态
-    data/<平台>/  登录二维码、watchlist、缓存等（由各插件的小节配置）
+data 布局（全新生成，根目录由 data_root 决定，默认 ./data）：
+    <data_root>/browser_profile/   全平台共用登录态
+    <data_root>/<平台>/  登录二维码、watchlist、缓存等（由各插件的小节配置）
 
-    data/logs/   hub.log
-    data/restart_schedule.json   全浏览器共用维护计划
+    <data_root>/logs/   hub.log、crash.log（进程级崩溃现场）
+
+data_root 可用 config.yaml 的 data_root 或环境变量 SWIFTDEDUP_DATA 指向
+源码树之外；模块内所有默认路径都从它派生（见 HubConfig.data_root）。
 """
 
 import yaml
@@ -89,6 +91,20 @@ class HubConfig:
             base = f"http://{self.api.get('host', '127.0.0.1')}:{self.api.get('port', 28801)}"
         return str(base).rstrip('/')
 
+    @property
+    def data_root(self) -> Path:
+        """运行数据根目录（默认 ./data），总是绝对路径。
+
+        优先级：环境变量 SWIFTDEDUP_DATA > config.yaml 的 data_root > ./data。
+        相对路径按当前工作目录解析（main.py 已 chdir 到项目根），因此把数据
+        目录放到源码树之外只需要改配置，不用改任何模块的默认值。
+        """
+        raw = os.environ.get('SWIFTDEDUP_DATA', '').strip()
+        if not raw:
+            raw = str(self._config.get('data_root') or './data')
+        p = Path(raw).expanduser()
+        return (p if p.is_absolute() else Path.cwd() / p).resolve()
+
     def get(self, key: str, default: Any = None) -> Any:
         keys = key.split('.')
         value: Any = self._config
@@ -112,8 +128,8 @@ class PlatformConfig:
         self.name = name                       # 平台名
         self._hub = hub
         self._section: Dict[str, Any] = hub.platforms.get(name, {}) or {}
-        # data 根：data/<平台名>/（dashboard / 硬编码路径改造的依据）
-        self.data_root = Path(f"./data/{name}")
+        # 平台 data 根：<data_root>/<平台名>/（dashboard / 硬编码路径的依据）
+        self.data_root = hub.data_root / name
 
     # ---- 平台专有节 ----
 
