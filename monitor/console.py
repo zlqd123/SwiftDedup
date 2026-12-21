@@ -6,7 +6,7 @@
 
     /ui/            门户（子页面超链接：登录 / 平台 / 信源 / 配置）
     /ui/login/      登录页：显示两平台二维码（网页直接扫码）+ 重新获取 + 状态
-    /ui/config/     配置页：config.yaml 全部配置项（可编辑保存，重启生效）
+    /ui/config/     配置页：config/config.yaml 全部配置项（可编辑保存，重启生效）
     /ui/sd/         信源面板（判重/信源/抓取名单，见 sd_api.py）
 
 登录流程要点（Phase 2 网页化）：
@@ -246,7 +246,7 @@ class Console:
                             content_type='text/html', charset='utf-8')
 
     def _config_path(self) -> Path:
-        return Path(getattr(self.config, 'config_path', 'config.yaml'))
+        return Path(getattr(self.config, 'config_path', 'config/config.yaml'))
 
     async def api_config_get(self, request):
         path = self._config_path()

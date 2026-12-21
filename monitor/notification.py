@@ -2,9 +2,9 @@
 
 """桌面通知 — 扫码登录提醒（plyer）
 
-**公共 API**：platform/ 下的平台插件通过 `from notification import
+**公共 API**：platform/ 下的平台插件通过 `from monitor.notification import
 notify_login_needed` 调用，签名视为稳定契约（qr_path 可选，app_name 可选）。
-框架根目录的这个模块是插件唯一允许直接依赖的非 monitor 模块。
+框架包 `monitor` 向插件提供这个公共模块。
 """
 
 from loguru import logger

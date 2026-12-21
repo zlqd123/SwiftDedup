@@ -1,6 +1,7 @@
 # SwiftDedup 配置示例
 # 平台专属小节写法见 platform/ 内各平台的 README；
-# 复制本文件为 config.yaml 后按需修改。
+# 复制本文件为同目录 config.yaml 后按需修改。
+# 默认读取 config/config.yaml；旧版根目录 config.yaml 仍作为兼容回退。
 
 # 运行数据根目录（默认 ./data）：浏览器登录态、日志、判重账本、各平台
 # 缓存/名单/二维码的默认位置都从它派生。想和源码树分开就把这里指到别处，
@@ -54,7 +55,7 @@ dedup:
   sync_burst_window: 60   # 同步突发兜底(秒)：同池其它平台刚发过号且双方数量相等时，
                           # 后到平台按重复处理（应对多平台同视频不同文案；0=关闭）
   tail_note: true
-  sources_file: sources.yaml
+  sources_file: config/sources.yaml
   # data_dir: ./data/dedup                # 缺省 = <data_root>/dedup
   # 历史播种（可选）：把旧监控缓存提炼成指纹，只学习不推送
   # seeds:

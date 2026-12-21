@@ -10,7 +10,7 @@
   （默认 2~5 分钟）；
 - 各平台页随后由 ack_restart 重新登录恢复监控页。
 
-config.yaml 的 maintenance.browser_restart 节（三项均可在网页 /ui/ 配置页热改）：
+config/config.yaml 的 maintenance.browser_restart 节（三项均可在网页 /ui/ 配置页热改）：
     enabled: true
     min_uptime_hours: 4      # 距上次启动的最短间隔（小时）
     guard_minutes: 10        # 整点/半点的保护半径（分钟）
@@ -34,7 +34,7 @@ class MaintenanceScheduler:
     """uptime 判定 + 避开整/半点 + 全平台投票 → 关浏览器 → 随机延迟后拉起
 
     三个关键参数（重启间隔小时数 / 整半点护栏分钟 / 关停后重启等待区间）
-    都支持**网页热改**：每轮 tick 前重读 config.yaml，保存即生效，无需重启进程。
+    都支持**网页热改**：每轮 tick 前重读 config/config.yaml，保存即生效，无需重启进程。
     """
 
     def __init__(self, config, backends: Dict[str, object], hub_browser):
@@ -50,7 +50,7 @@ class MaintenanceScheduler:
             b._restart_today = None
 
     def _load_params(self):
-        """从 config.yaml 读三个可热改参数（带默认值）"""
+        """从 config/config.yaml 读三个可热改参数（带默认值）"""
         br = (self.config.maintenance or {}).get('browser_restart', {}) or {}
         self._enabled = bool(br.get('enabled', False))
         self._min_uptime_hours = float(br.get('min_uptime_hours', 4))

@@ -20,21 +20,65 @@ data 布局（全新生成，根目录由 data_root 决定，默认 ./data）：
 
     <data_root>/logs/   hub.log、crash.log（进程级崩溃现场）
 
-data_root 可用 config.yaml 的 data_root 或环境变量 SWIFTDEDUP_DATA 指向
+data_root 可用 config/config.yaml 的 data_root 或环境变量 SWIFTDEDUP_DATA 指向
 源码树之外；模块内所有默认路径都从它派生（见 HubConfig.data_root）。
 """
 
 import yaml
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Union
+
+
+def resolve_config_path(config_path: Optional[Union[str, Path]] = None,
+                        root: Optional[Union[str, Path]] = None) -> Path:
+    """解析主配置路径：显式路径优先，否则 config/config.yaml → 根目录旧路径。"""
+    if config_path:
+        return Path(config_path)
+    base = Path(root) if root is not None else Path('.')
+    for rel in ('config/config.yaml', 'config.yaml'):
+        candidate = base / rel
+        if candidate.exists():
+            return candidate
+    return base / 'config/config.yaml'
+
+
+def resolve_sources_path(config, raw_sources: Optional[str] = None,
+                         root: Optional[Union[str, Path]] = None) -> Path:
+    """解析 sources.yaml：默认 config/sources.yaml，兼容配置目录相对路径与旧根路径。"""
+    base = Path(root) if root is not None else Path('.')
+    if not raw_sources:
+        for candidate in (base / 'config/sources.yaml', base / 'sources.yaml'):
+            if candidate.exists():
+                return candidate
+        return base / 'config/sources.yaml'
+    raw = Path(raw_sources)
+    if raw.is_absolute():
+        return raw
+    candidates = []
+    cfg_path = getattr(config, 'config_path', None)
+    if cfg_path:
+        cp = Path(cfg_path)
+        if not cp.is_absolute():
+            cp = base / cp
+        candidates.append(cp.parent / raw)
+    candidates.extend([base / raw, base / 'config' / raw.name, base / raw.name])
+    seen = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.exists():
+            return candidate
+    return base / raw
 
 
 class HubConfig:
     """hub 根配置，直接持有原始 dict"""
 
-    def __init__(self, config_path: str = "config.yaml"):
-        self.config_path = Path(config_path)
+    def __init__(self, config_path: Optional[Union[str, Path]] = None):
+        self.config_path = resolve_config_path(config_path)
         self._config = self._load()
 
     def _load(self) -> Dict[str, Any]:
@@ -95,7 +139,7 @@ class HubConfig:
     def data_root(self) -> Path:
         """运行数据根目录（默认 ./data），总是绝对路径。
 
-        优先级：环境变量 SWIFTDEDUP_DATA > config.yaml 的 data_root > ./data。
+        优先级：环境变量 SWIFTDEDUP_DATA > config/config.yaml 的 data_root > ./data。
         相对路径按当前工作目录解析（main.py 已 chdir 到项目根），因此把数据
         目录放到源码树之外只需要改配置，不用改任何模块的默认值。
         """

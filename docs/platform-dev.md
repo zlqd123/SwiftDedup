@@ -14,8 +14,12 @@
 ```
 SwiftDedup/                      ← 框架仓库（不认识任何具体平台）
 ├── main.py                      ← 编排入口（见 §4 生命周期）
-├── notification.py              ← 公共 API：桌面通知（插件可调用）
+├── config/
+│   ├── config.example.yaml      ← 配置示例
+│   ├── config.yaml              ← 用户配置（不入库）
+│   └── sources.yaml             ← 信源映射（不入库）
 ├── monitor/
+│   ├── notification.py          ← 公共 API：桌面通知（插件可调用）
 │   ├── core/platform.py         ← 插件注册表 + 目录自动发现
 │   ├── dedup/engine.py          ← 判重引擎（ingest → 指纹 → 按信源分池比对）
 │   ├── dedup/seeder.py          ← 历史缓存播种
@@ -60,11 +64,10 @@ from monitor.core.platform import (
   平台没有实现某钩子时框架走默认行为（如 `attr(...,'lottery_filtered')` 为
   None 则不做抽奖过滤）。
 
-框架另外公开的插件可用 API（`notification` 位于仓库根，是插件唯一允许
-直接依赖的非 `monitor` 模块，签名视为稳定契约）：
+框架另外公开的插件可用 API（`monitor.notification`，签名视为稳定契约）：
 
 ```python
-from notification import notify_login_needed
+from monitor.notification import notify_login_needed
 notify_login_needed(str(qr_path), app_name="SwiftDedup")   # qr_path 可省略
 ```
 
@@ -76,7 +79,7 @@ notify_login_needed(str(qr_path), app_name="SwiftDedup")   # qr_path 可省略
 
 | 属性 | 类型 | 用途 |
 |---|---|---|
-| `name` | str | 注册键，== config.yaml `platforms.<name>` 节名 == 目录名 |
+| `name` | str | 注册键，== config/config.yaml `platforms.<name>` 节名 == 目录名 |
 | `display_name` | str | 页面显示名（门户卡片/顶栏/信源标签/日志前缀） |
 | `domains` | tuple[str] | 平台主页域名（登录跳转校验、外链识别用） |
 | `manual_url` | str | `/ui/opener/<name>` 打开有头浏览器时落地的页面 |
@@ -89,7 +92,7 @@ def create_service(self, platform_config, hub_browser) -> Service
 ```
 
 - `platform_config`：`PlatformConfig` 包装（`.name`、`.monitor`、`.storage`、
-  `.watchlist`、`.temp_user_ids`、`devtools` 等按 config.yaml 小节切好的属性）；
+  `.watchlist`、`.temp_user_ids`、`devtools` 等按 config/config.yaml 小节切好的属性）；
 - `hub_browser`：共享浏览器（`HubBrowser` 实例，playwright + 持久化
   登录 profile，登录二维码直接用它开页面，勿自建 playwright）。
 
@@ -169,7 +172,7 @@ if self.engine:
 
 ## 5. 平台数据文件布局（约定俗成，框架只读）
 
-`data_root` 是运行数据根目录（默认 `./data`，可经 config.yaml 的
+`data_root` 是运行数据根目录（默认 `./data`，可经 config/config.yaml 的
 `data_root` 或环境变量 `SWIFTDEDUP_DATA` 指到源码树之外），下文记作
 `<data_root>`。
 
@@ -236,7 +239,7 @@ if self.engine:
 保留本地兜底；删除本地重复实现前必须确认框架最低版本并写入平台 README。
 平台字段、缓存布局、图片/头像端点、登录抓取流程仍属于平台插件。
 
-## 8. config.yaml 平台小节
+## 8. config/config.yaml 平台小节
 
 `platforms.<name>.enabled: true` 之后，其余键全部是**读给插件自己**的
 （框架只读语言的 enabled 开关，其余原样透传给插件）：
@@ -264,7 +267,7 @@ platforms:
 3. 平台类 + `create_service`；service 按 §4 实现生命周期与路由注册；
 4. 面板（可先省略——没有面板平台也能完整登录/抓取/判重）；
 5. `plugin.py`：`register(_bind(平台类, hooks)())`；或暴露模块级 `PLUGIN = 平台类实例` 也行；
-6. 平台 README（config.yaml 小节样例）；
+6. 平台 README（config/config.yaml 小节样例）；
 7. 回归：在 `platform/` 下运行 `python tools/verify_corpus.py`（判重回归,新平台不破坏既有
    canonical 61 / duplicate 22 基线）；启动自检看「[平台] 插件目录检索完成：
    注册 N 个」，随后 `/ui/<名称>/` 面板与自动登录应全部可用。

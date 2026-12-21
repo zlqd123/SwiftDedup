@@ -1,5 +1,9 @@
 # 运行数据 / 用户私有
 data/
+config/config.yaml
+config/config.yaml.bak
+config/sources.yaml
+# 旧版根目录路径（兼容保留）
 config.yaml
 config.yaml.bak
 sources.yaml

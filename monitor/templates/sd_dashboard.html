@@ -38,7 +38,7 @@
     <input id="wl-name" placeholder="昵称（可选）">
     <select id="wl-link"><option value="0">未关联</option></select>
     <button type="submit">加入抓取</button></form>
-  <div class="mute">只有名单内的账号才会被监控/落盘；名单可在 sources.yaml 之外随时增删。
+  <div class="mute">只有名单内的账号才会被监控/落盘；名单可在 config/sources.yaml 之外随时增删。
    部分平台还需该账号在浏览器的“关注”列表中。</div></div>
  <div class="card"><h2>待认领账号</h2><div id="unclaimed"></div></div>
  <div class="card"><h2>昵称管理（跨平台）</h2><div id="nicks"></div>
@@ -91,7 +91,7 @@ async function refresh(){
       <select id="lkg-${x.sid}">${PLAT_OPTS}</select>
       <input id="lk-${x.sid}" placeholder="账号 UID" style="width:170px">
       <button class="btn-min">关联</button></form></div>`}).join('')
-    || '<div class="mute">尚未定义任何信源 — 到 sources.yaml 手动填写或下方新建</div>';
+    || '<div class="mute">尚未定义任何信源 — 到 config/sources.yaml 手动填写或下方新建</div>';
   document.getElementById('unclaimed').innerHTML =
     Object.entries(s.unclaimed||{}).map(([p,us])=> us.map(u=>
       `<span class="tag ${p}">${platOf(p)}：${esc(nickOf(p, u.uid||u) || u.uid||u)}<span class="dim">${esc(u.uid||u)}</span></span>`).join(' ')).join('<br>')

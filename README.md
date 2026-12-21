@@ -12,8 +12,8 @@ Windows PowerShell：
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python -m pip install --require-hashes -r requirements.lock
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+.\.venv\Scripts\python -m pip install .
+if (-not (Test-Path config\config.yaml)) { Copy-Item config\config.example.yaml config\config.yaml }
 .\.venv\Scripts\python -m playwright install chromium
 ```
 
@@ -21,12 +21,12 @@ Linux（浏览器系统依赖命令适用于受 Playwright 支持的发行版）
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements.lock
-cp -n config.example.yaml config.yaml
+.venv/bin/python -m pip install .
+cp -n config/config.example.yaml config/config.yaml
 .venv/bin/python -m playwright install --with-deps chromium
 ```
 
-已有用户配置时保留原文件，按 [配置示例](<config.example.yaml>) 补充需要的字段。
+已有用户配置时保留原文件，按 [配置示例](<config/config.example.yaml>) 补充需要的字段。
 在配置中设置 `api.host`、`api.port`（默认 28801）以及需要的平台插件配置，
 再使用虚拟环境中的 Python 执行 `python main.py`。运行数据默认写在 `./data`；
 要让数据与源码树分开，设置 `data_root`（或环境变量 `SWIFTDEDUP_DATA`），
@@ -39,8 +39,8 @@ Linux 的 `--with-deps` 还会安装系统库；
 ```
 SwiftDedup/
 ├── main.py                # 编排入口：插件发现 → 共享浏览器 → 平台服务 → 控制台/API
-├── notification.py        # 公共 API：桌面通知（平台插件可调用）
 ├── monitor/
+│   ├── notification.py    # 公共 API：桌面通知（平台插件可调用）
 │   ├── core/platform.py   # 平台插件注册表 + 目录自动发现
 │   ├── plugin_sdk/        # 可选公共层：面板基类/名单存储/FeedBuilder/浏览器基础
 │   ├── process_guard.py   # 启动崩溃日志、端口预检、关窗退出与日志初始化
@@ -60,7 +60,10 @@ SwiftDedup/
 ├── platform/              # 平台插件安装位（git clone 各平台插件仓库到此）
 ├── tests/                 # 核心回归（unittest discovery）
 ├── docs/                  # 平台插件开发指南
-├── config.example.yaml    # 配置示例（config.yaml 不入库）
+├── config/                # 运行时配置入口
+│   ├── config.example.yaml # 配置示例（入库）
+│   ├── config.yaml        # 用户配置（不入库）
+│   └── sources.yaml       # 信源映射（不入库）
 └── data/                  # 运行数据（不入库；可用 data_root 移到源码树之外）
 ```
 
@@ -68,7 +71,7 @@ SwiftDedup/
 
 1. 把平台插件仓库 clone 为 `SwiftDedup/platform/`（或其一级子目录）；
 2. 启动 `python main.py`，框架自动检测 `platform/` 并注册其中的平台；
-3. 按 `platform/` 内各平台 README 填写 `config.yaml` 的 `platforms.<name>` 小节。
+3. 按 `platform/` 内各平台 README 填写 `config/config.yaml` 的 `platforms.<name>` 小节。
 
 插件需提供（见 `monitor/core/platform.py` 的注释契约）：
 
@@ -77,7 +80,7 @@ SwiftDedup/
 - 展示钩子：`display_text` / `forward_note` / `image_urls` / `post_link`
 - 播种钩子：`iter_seed_cache`
 
-插件还可调用框架的公共 API：`from notification import notify_login_needed`
+插件还可调用框架的公共 API：`from monitor.notification import notify_login_needed`
 （扫码登录提醒；`qr_path` 传本平台二维码路径，`app_name` 可选）。
 
 **想接入一个新平台？** 全部契约、生命周期、钩子语义、数据布局与操作
@@ -121,8 +124,8 @@ SwiftDedup/
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
-| `/api/config` | GET | 读取当前 `config.yaml` 结构化视图 |
-| `/api/config` | POST | 保存配置（写回 `config.yaml`） |
+| `/api/config` | GET | 读取当前 `config/config.yaml` 结构化视图 |
+| `/api/config` | POST | 保存配置（写回 `config/config.yaml`） |
 
 ### 聚合查询（data，只读）
 
@@ -212,7 +215,7 @@ B 站缓存文本 28 天（每用户最多 20 条）、原始响应归档 7 天�
 Linux 换为 `.venv/bin/python`），检查语法并通过标准库 unittest discovery 执行全部核心回归：
 
 ```sh
-python -m compileall -q main.py notification.py monitor tests
+python -m compileall -q main.py monitor tests
 python -m unittest discover -s tests -p "test_*.py" -v
 python tests/test_fixes.py
 ```
@@ -235,26 +238,18 @@ SWIFTDEDUP_PLUGIN_TESTS=1 python -m unittest tests.test_fixes.OptionalPluginInte
 没有插件仓库时，这两项仍会明确跳过；启用且存在插件时，导入或断言失败会使测试失败。
 真实插件测试同时隔离注册表与插件模块缓存，避免影响后续核心测试。
 
-工程配置（项目元数据、ruff/pytest 工具配置）在 [pyproject.toml](<pyproject.toml>)；
-[requirements.txt](<requirements.txt>) 保留直接依赖的兼容范围，仍支持原有
-`python -m pip install -r requirements.txt` 安装方式；需要可复现环境时使用
-[requirements.lock](<requirements.lock>)，其中固定全部传递依赖、平台条件与发行包 SHA-256。
-[CI](<.github/workflows/tests.yml>) 仅从锁文件安装，在 Windows/Linux、Python 3.11–3.14
-执行语法检查和全部核心回归，并在 Windows 显式检查 GBK 输出。
-
-锁文件由 uv 0.12.5 从直接依赖真实解析生成，更新依赖后重新生成并验证（uv 仅为维护工具，
-不新增运行或测试依赖）：
+工程配置（项目元数据、运行依赖、ruff/pytest 工具配置）统一在 [pyproject.toml](<pyproject.toml>)；
+运行依赖只限制最低版本（`>=`，不限制最高版本），不再维护单独的 requirements 文件。
 
 ```sh
-python -m pip install uv==0.12.5
-uv pip compile requirements.txt --python-version 3.11 --universal --generate-hashes --output-file requirements.lock
-python -m pip install --require-hashes -r requirements.lock
+python -m pip install .
 python -m pip check
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-`--universal` 保留跨系统和 Python 版本需要的条件依赖；更新锁后应检查差异并让 CI 矩阵通过。
-浏览器二进制由已锁定版本的 Playwright 安装，系统库仍由操作系统提供。
+[CI](<.github/workflows/tests.yml>) 直接按 `pyproject.toml` 安装依赖，并在 Windows/Linux、
+Python 3.11–3.14 上执行语法检查和全部核心回归；Windows 还会显式检查 GBK 输出。
+浏览器二进制由 Playwright 安装，系统库仍由操作系统提供。
 
 ## License
 

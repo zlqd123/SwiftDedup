@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 
-"""信源注册表 — sources.yaml 手动编写的 sid/name/account 分组 + 运行期增量
+"""信源注册表 — config/sources.yaml 手动编写的 sid/name/account 分组 + 运行期增量
 
 双层数据：
-- sources.yaml      使用者手动编写的分组与 sid/name（权威，不回写）
+- config/sources.yaml      使用者手动编写的分组与 sid/name（权威，不回写）
 - data/sources.json 运行期增量（面板 PATCH 建立的关联/新建信源），合并优先
 
 分组语义（spec §1 / D7）：一个 sid = 一个判重池；同一平台可挂多个账号；
@@ -36,7 +36,7 @@ class SourceRegistry:
     # ---------- 加载 ----------
 
     def check_reload(self):
-        """防抖检查：sources.yaml / sources.json 手工编辑 → 自动 reload（mtime 两次 stat，轻）"""
+        """防抖检查：config/sources.yaml / sources.json 手工编辑 → 自动 reload（mtime 两次 stat，轻）"""
         try:
             ys = self.yaml_path.stat().st_mtime if self.yaml_path.exists() else 0
             rs = self.runtime_path.stat().st_mtime if self.runtime_path.exists() else 0
@@ -49,13 +49,13 @@ class SourceRegistry:
         return True
 
     def reload(self):
-        """sources.yaml + sources.json 双层合并
+        """config/sources.yaml + sources.json 双层合并
 
         合并规则（修复：UI 改动必须对 yaml 定义的信源也生效，且重启不回弹）：
         - 运行层按**平台级列表**覆盖 yaml：某平台 key 出现在运行层记录（含显式空
           列表，表达"从 yaml 移除该平台全部账号"）即以运行层为准；
         - 运行层墓碑（deleted: true）屏蔽 yaml 里已被 UI 删除的信源；
-        - 未被运行层触碰的平台/字段继续跟随 sources.yaml 编辑（yaml 仍是权威底稿）。
+        - 未被运行层触碰的平台/字段继续跟随 config/sources.yaml 编辑（yaml 仍是权威底稿）。
         """
         self._sources, self._index = {}, {}
         self._unclaimed = {p: [] for p in _plat_names()}
@@ -72,7 +72,7 @@ class SourceRegistry:
                         self._unclaimed[p].append({'uid': str(uid),
                                                    'from': 'yaml'})
             except Exception as e:
-                logger.error(f"sources.yaml 解析失败: {e}")
+                logger.error(f"config/sources.yaml 解析失败: {e}")
 
         tombstones = set()
         if self.runtime_path.exists():
@@ -222,7 +222,7 @@ class SourceRegistry:
         """把一次 UI 变更写入运行层（sources.json）。
 
         只覆盖被触碰的平台级列表 / 信源级字段（name、dedup），未触碰的继续跟随
-        sources.yaml —— 运行层显式空列表表示"从 yaml 移除该平台全部账号"，
+        config/sources.yaml —— 运行层显式空列表表示"从 yaml 移除该平台全部账号"，
         由此换源/解绑/删除对 yaml 定义的信源同样生效且重启不回弹。"""
         sid = int(sid)
         rec = self._sources.get(sid)

@@ -8,9 +8,9 @@
     各平台 Service  每平台一个监控页（由 platform/ 插件提供），转换成标准 Post
     HubAPIServer    一个 HTTP 端口承载全部平台路由（/{platform}/api/...、/{platform}/rss/{id}）
     Maintenance     每日维护重启（uptime 判定 + 避开整/半点 + 全平台投票）
-    sources.yaml    信源映射（Phase 2：跨平台竞速去重，先落位不生效）
+    config/sources.yaml 信源映射（Phase 2：跨平台竞速去重，先落位不生效）
 
-每个平台可在 config.yaml 的 platforms.<name>.enabled 单独开关；平台代码
+每个平台可在 config/config.yaml 的 platforms.<name>.enabled 单独开关；平台代码
 不认识其它平台，互不影响。
 
 崩溃可观测：
@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from loguru import logger
 
 from monitor.cleanup import CleanupScheduler
-from monitor.hub_config import HubConfig, PlatformConfig
+from monitor.hub_config import HubConfig, PlatformConfig, resolve_sources_path
 from monitor.hub_browser import HubBrowser
 from monitor.hub_api import HubAPIServer
 from monitor.process_guard import (install_console_close_handler,
@@ -49,7 +49,7 @@ from monitor.maintenance import MaintenanceScheduler
 class SwiftDedupApp:
     """监控系统主类 — 编排 HubBrowser / 平台服务 / 统一 API / 维护调度"""
 
-    def __init__(self, config_path: str = "config.yaml"):
+    def __init__(self, config_path: Optional[str] = None):
         self.config = HubConfig(config_path)
         self.hub_browser: Optional[HubBrowser] = None
         self.api: Optional[HubAPIServer] = None
@@ -162,8 +162,9 @@ class SwiftDedupApp:
                 from monitor.dedup.engine import DedupEngine
                 from monitor.dedup.seeder import Seeder
                 from monitor.sd_api import SDHub
-                self.registry = SourceRegistry(dd.get('sources_file', 'sources.yaml'),
-                                               dedup_dir)
+                sources_path = resolve_sources_path(self.config,
+                                                    dd.get('sources_file'))
+                self.registry = SourceRegistry(str(sources_path), dedup_dir)
                 self.ledger = Ledger(dedup_dir)
                 self.engine = DedupEngine(self.config, self.registry, self.ledger)
                 self.sdhub = SDHub(self.config, self.engine, self.registry)
@@ -338,10 +339,10 @@ class SwiftDedupApp:
 
 
 async def main():
-    # 所有相对路径（./data/...、sources.yaml、config.yaml）统一锚定到项目根：
+    # 所有相对路径（./data/...、config/...）统一锚定到项目根：
     # 无论从哪个目录启动，都落到同一套数据目录
     os.chdir(Path(__file__).resolve().parent)
-    app = SwiftDedupApp("config.yaml")
+    app = SwiftDedupApp()
     # 崩溃钩子要在一切业务之前装好：晚了就抓不到启动阶段的死亡
     install_crash_hooks(app.config.data_root)
     await app.start()

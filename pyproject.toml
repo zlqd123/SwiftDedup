@@ -1,6 +1,5 @@
-# 工程配置：项目元数据 + 工具链（ruff / pytest）
-# 运行依赖仍以 requirements.txt（直接依赖）/ requirements.lock（可复现）为唯一口径，
-# 避免与 [project] 里的列表形成第二份会漂移的清单。
+# 工程配置：项目元数据 + 依赖 + 工具链（ruff / pytest）
+# 运行依赖统一在 [project].dependencies 维护，仅限制最低版本；不再维护 requirements 文件。
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -14,16 +13,28 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
 authors = [{ name = "zlqd123" }]
+dependencies = [
+    "playwright>=1.49",
+    "pyyaml>=6.0",
+    "aiohttp>=3.9.1",
+    "loguru>=0.7.2",
+    "httpx>=0.27",
+    "qrcode>=7.4",
+    "Pillow>=10.0",
+    "pyzbar>=0.1.9",
+    "plyer>=2.0",
+    "psutil>=5.9",
+]
 
 [tool.setuptools]
-py-modules = ["main", "notification"]
+py-modules = ["main"]
 
 [tool.setuptools.packages.find]
 include = ["monitor*"]
 
 [tool.setuptools.package-data]
-# 页面模板是包数据（不参与导入），安装后必须随 wheel 一起分发
-monitor = ["templates/*.html", "templates/*.css"]
+# 页面模板/静态资源是包数据（不参与导入），安装后必须随 wheel 一起分发
+monitor = ["templates/*.html", "templates/*.css", "templates/*.js", "templates/*.png"]
 
 [tool.ruff]
 target-version = "py311"

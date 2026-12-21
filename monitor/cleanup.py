@@ -15,7 +15,7 @@
 平台相关的清理实现仍留在各插件，框架只负责到点触发、失败隔离与日志；
 所有调度与框架级清理逻辑都在本文件，插件只需提供 CleanupJob。
 
-配置（config.yaml）：
+配置（config/config.yaml）：
     maintenance:
       cleanup:
         enabled: true
