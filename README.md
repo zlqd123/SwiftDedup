@@ -26,6 +26,10 @@ cp -n config/config.example.yaml config/config.yaml
 .venv/bin/python -m playwright install --with-deps chromium
 ```
 
+Windows 也可以用根目录的 `swift.bat`（默认 `shell` 省内存 profile）或
+`swift_base.bat`（强制完整 Chromium 内核，兼容/风控回退）启动；两者退出后都会
+把退出码追加到 `data\logs\hub.log`。
+
 已有用户配置时保留原文件，按 [配置示例](<config/config.example.yaml>) 补充需要的字段。
 在配置中设置 `api.host`、`api.port`（默认 28801）以及需要的平台插件配置，
 再使用虚拟环境中的 Python 执行 `python main.py`。运行数据默认写在 `./data`；
@@ -209,7 +213,19 @@ SwiftDedup/
 B 站缓存文本 28 天（每用户最多 20 条）、原始响应归档 7 天、日志 7 天、
 判重指纹 365 天、浏览器可丢弃缓存 30 天。判重别名账本永久保留。
 
-## 测试与依赖锁
+## 日志分级
+
+默认控制台输出 `INFO`，文件日志与面板日志 sink 接收 `DEBUG`（见
+`monitor/process_guard.setup_logging` 与 `DashboardBase`）。
+
+- `INFO`：启动摘要、登录/抓取结果、平台就绪、启动跳过、关注同步、API/控制台入口、维护开关；
+- `DEBUG`：浏览器参数、存储/过滤初始化、页面访问/等待/拦截流程、缓存命中、过期清理成功、播种明细；
+- 端口预检的普通“空闲”结果不输出；被占用、重试、释放和启动中止仍会打印。
+
+平台 dashboard 的 `_classify` 会解析 `📢 新动态作者`、`📢 抓取到`、`启动跳过:`、
+`[广告过滤]` 等摘要前缀（见 `docs/platform-dev.md` §6），改动日志级别时需保留这些格式。
+
+## 测试与依赖
 
 使用虚拟环境中的 Python（Windows 可把下面的 `python` 换为 `.\.venv\Scripts\python`，
 Linux 换为 `.venv/bin/python`），检查语法并通过标准库 unittest discovery 执行全部核心回归：

@@ -200,8 +200,14 @@ if self.engine:
   (`sdplat.<平台名>.*`) 映射；
 - **网页侧什么也不用做**：各平台面板挂的 loguru sink 读原始
   `record['message']`，聚合管理页读的是判重账本的结构化事件——都没前缀；
+- 默认日志级别：控制台 `INFO`、文件 `DEBUG`；面板日志 sink 按 `DEBUG` 接收框架与
+  本平台模块的记录，所以面板实时日志仍能看到过程级明细；
+- `INFO` 只放启动摘要、登录/抓取结果、平台就绪、启动跳过/关注同步和运维开关；
+  浏览器参数、存储/过滤初始化、页面访问/等待/拦截、缓存命中、清理成功和播种细节
+  用 `DEBUG`（避免控制台启动时刷屏）；
 - 面板着自己的 `.dashboard.py/_classify` 解析平台关键日志（新动态作者、
-  启动跳过聚合等），格式约定与本平台 service 打的日志保持一致即可。
+  `📢 抓取到`、启动跳过聚合、广告过滤统计等）；这些摘要建议保持 `INFO` 且保持
+  既有前缀，改了前缀必须同步更新对应 dashboard 的解析逻辑。
 
 ## 7. 平台面板推荐结构（参考实现：各平台 dashboard.py/.js）
 
@@ -269,7 +275,7 @@ platforms:
 5. `plugin.py`：`register(_bind(平台类, hooks)())`；或暴露模块级 `PLUGIN = 平台类实例` 也行；
 6. 平台 README（config/config.yaml 小节样例）；
 7. 回归：在 `platform/` 下运行 `python tools/verify_corpus.py`（判重回归,新平台不破坏既有
-   canonical 61 / duplicate 22 基线）；启动自检看「[平台] 插件目录检索完成：
+   canonical 61 / duplicate 21 基线）；启动自检看「[平台] 插件目录检索完成：
    注册 N 个」，随后 `/ui/<名称>/` 面板与自动登录应全部可用。
 8. 面板优先使用 `monitor.plugin_sdk`（§7.1）；接入时校验 `SDK_VERSION` 并先在
    平台 README 写明最低框架版本。
