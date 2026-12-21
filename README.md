@@ -42,9 +42,14 @@ SwiftDedup/
 ├── notification.py        # 公共 API：桌面通知（平台插件可调用）
 ├── monitor/
 │   ├── core/platform.py   # 平台插件注册表 + 目录自动发现
+│   ├── plugin_sdk/        # 可选公共层：面板基类/名单存储/FeedBuilder/浏览器基础
+│   ├── process_guard.py   # 启动崩溃日志、端口预检、关窗退出与日志初始化
+│   ├── textutil.py        # 零宽/URL/分隔线等公共文本工具
 │   ├── dedup/             # 判重引擎：指纹 / 多池竞速 / 信源注册表 / 播种器
 │   ├── console.py         # 网页控制台：门户 / 登录 / 配置 / 操作账号
-│   ├── sd_api.py          # 聚合管理：信源管理面板 / 事件页 / 订阅流 / 账本查询
+│   ├── sd_api.py          # 聚合管理门面（sd_query/sd_admin mixin）
+│   ├── sd_query.py        # 信源查询 / 订阅流
+│   ├── sd_admin.py        # 管理 API
 │   ├── hub_api.py         # 平台路由统一挂载（add_service/add_registrar）
 │   ├── hub_browser.py     # 全插件共享的 Playwright 底层
 │   ├── hub_config.py      # 配置读取 + data_root（运行数据根目录）

@@ -61,13 +61,11 @@ const KIND_CN_EV = {duplicate:'重复', canonical:'主帖', exact:'精确命中'
   unclaimed:'未关联', released:'放行', mode:'模式', seed_done:'播种完成',
   fingerprint:'指纹', skipped_lottery:'抽奖跳过', empty_text:'无文字', known:'已见过',
   skipped_empty_forward:'空转发跳过'};
-const MOODE_UNUSED = 0;
 function platOf(p){ return PLAT_CN[p] || p; }
 function cntFmt(c){
   const ks = Object.keys(c).sort((a,b)=>b.localeCompare(a)).slice(0,3);
   return ks.map(k=>k.slice(4,6).replace(/^0/,'') + '月' + k.slice(6,8).replace(/^0/,'') + '日 ' + c[k]).join(' · ') || '—';
 }
-function modeOf(m){ return m; }
 let logOffset = 0;
 const NICKD = {};   // 平台 → {uid: 昵称}
 const nickOf = (p, u) => ((NICKD[p] || {})[String(u)]) || '';

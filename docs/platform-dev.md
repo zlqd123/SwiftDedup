@@ -193,34 +193,48 @@ if self.engine:
 ## 6. 日志前缀与网页面板行为
 
 - 控制台/文件日志每行自动加 `[来源]`：`[框架]` 或注册表显示名
-  （`[平台显示名]`），由 `main._setup_logging` 按 record 调用模块
+  （`[平台显示名]`），由 `monitor.process_guard.setup_logging` 按 record 调用模块
   (`sdplat.<平台名>.*`) 映射；
 - **网页侧什么也不用做**：各平台面板挂的 loguru sink 读原始
   `record['message']`，聚合管理页读的是判重账本的结构化事件——都没前缀；
 - 面板着自己的 `.dashboard.py/_classify` 解析平台关键日志（新动态作者、
   启动跳过聚合等），格式约定与本平台 service 打的日志保持一致即可。
 
-## 7. 平台面板推荐结构（参考实现：各平台 dashboard.py/.html）
+## 7. 平台面板推荐结构（参考实现：各平台 dashboard.py/.js）
 
-面板推荐为自足的**单文件页面**（`<平台>/dashboard.html` + 读盘服务），
-不依赖 CDN：
+面板公共骨架在框架仓（`monitor/plugin_sdk/`），平台只提供钩子和一段小型 JS：
 
-- 样式与主题脚本统一从框架引入：`/ui/assets/common.css`、`/ui/assets/common.js`
+- 页面由框架模板 `monitor/templates/platform_dashboard.html` + 公共脚本
+  `monitor/templates/platform-dashboard.js` 承载；两份资源统一经
+  `/ui/assets/platform-dashboard.js` 提供，平台不再复制整份 HTML；
+- 平台 `dashboard.js` 只需定义 `profileUrl(uid)`、`latestCell(a)`、
+  `renderStats(d, sys)` 三个函数；轮询（1s/3s/5s/10s/暂停）、SSE 实时日志、
+  账号拼音排序、日志过滤和响应式布局由公共脚本负责；
+- 样式与主题仍统一从框架引入：`/ui/assets/common.css`、`/ui/assets/common.js`
   （明/暗主题、跟随系统、手动切换与响应式布局由框架负责）；
-- 顶栏使用 `<nav>` 占位 `__NAV__`，由 `Dashboard.page` 用
-  `monitor.templating.nav_html()` 注入（保证所有页面导航顺序与位置一致）；
-- `poll()` 轮询 `fetch('/ui/<名称>/stats')`（1s/3s/5s/10s/暂停）；
-- SSE 接 `EventSource('/ui/<名称>/api/events/stream')` 实时日志；
+- `dashboard.py` 继承 `monitor.plugin_sdk.dashboard.DashboardBase`，实现
+  `_classify`、`_accounts`、`_system_stats`、`_extra_stats`、`_page_context`；
+  `attach_logger`、`stats`、`note_request`、SSE、路由和页面渲染由基类提供；
+- 顶栏导航由 `monitor.templating.nav_html()` 注入（保证所有页面导航顺序与位置一致）；
 - 账号按拼音排序（Intl zh 升序 + 数字开头排尾），昵称→个人主页蓝链；
-- 「只显示账号的位置一律昵称优先」；重要事件/非关注账号/实时日志 5 章节框
-  可直接照搬现有平台模板（两平台面板 HTML 高度同构）。
+- 「只显示账号的位置一律昵称优先」。
 
-`dashboard.py` 要点：
-- `attach_logger`：挂只进内存的 loguru sink（DEBUG 全量 ring buffer），
-  `dashboard_level` 只是页面默认展示级别；
-- `stats()` 返回 system（页面存活/运行时长/重启/内存）/accounts/events/skip 等；
-- `note_request`（API 中间件回调）供“请求数/失败/1小时”列；
-- `_daily_tick`：日界切累计器（today_new/skipped 等）。
+## 7.1 plugin_sdk（可选公共层）
+
+`monitor.plugin_sdk` 提供与平台无关的基础设施，平台仓库首次接入时建议在
+`plugin.py` 校验 `SDK_VERSION`（框架先升级，插件后升级）：
+
+| 组件 | 用途 |
+|---|---|
+| `DashboardBase` | 面板日志环、请求计数、进程树内存、SSE、路由与页面骨架 |
+| `WatchlistStore` | watchlist.json 的加载/重载/保存、昵称读写与增删 |
+| `FeedBuilder` | RSS 2.0 / Atom 输出与 XML 转义 |
+| `BrowserUtilityMixin` / `save_qr_image` | 媒体阻断、登录导航退避重试、二维码落盘 |
+| `register_feed_routes` | `/rss{p}/{id}`、`/atom{p}/{id}` 路由骨架 |
+
+迁移期插件可用 `try: from monitor.plugin_sdk import ... except ImportError:`
+保留本地兜底；删除本地重复实现前必须确认框架最低版本并写入平台 README。
+平台字段、缓存布局、图片/头像端点、登录抓取流程仍属于平台插件。
 
 ## 8. config.yaml 平台小节
 
@@ -251,9 +265,11 @@ platforms:
 4. 面板（可先省略——没有面板平台也能完整登录/抓取/判重）；
 5. `plugin.py`：`register(_bind(平台类, hooks)())`；或暴露模块级 `PLUGIN = 平台类实例` 也行；
 6. 平台 README（config.yaml 小节样例）；
-7. 回归：`python tools/verify_corpus.py`（判重回归,新平台不破坏既有
+7. 回归：在 `platform/` 下运行 `python tools/verify_corpus.py`（判重回归,新平台不破坏既有
    canonical 61 / duplicate 22 基线）；启动自检看「[平台] 插件目录检索完成：
    注册 N 个」，随后 `/ui/<名称>/` 面板与自动登录应全部可用。
+8. 面板优先使用 `monitor.plugin_sdk`（§7.1）；接入时校验 `SDK_VERSION` 并先在
+   平台 README 写明最低框架版本。
 
 ## 10. 合规红线
 

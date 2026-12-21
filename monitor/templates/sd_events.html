@@ -65,9 +65,6 @@
 const PLATFORMS=__PLAT_BOOT__;
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const fmtCN = ts => { if(ts==null) return "—"; const d = new Date(ts*1000);
-  return `${d.getMonth()+1}月${d.getDate()}日 ${d.toTimeString().slice(0,5)}`; };
-
 const KIND_CN = {dup:'重复', duplicate:'重复', canonical:'主帖', exact:'精确命中',
   near_miss:'近失', unclaimed:'未关联', released:'放行', mode:'模式',
   seed_done:'播种完成', fingerprint:'指纹', known:'已见过', empty_text:'无文字',
@@ -80,7 +77,6 @@ const DOT = {mode:'var(--cyan)', seed_done:'var(--green)', released:'var(--green
   unclaimed:'var(--red)', near_miss:'var(--yellow)'};
 
 // —— 级别过滤（默认 INFO 及以上） ——
-const LV_ORDER = ["DEBUG","INFO","WARNING","ERROR"];
 let lvOn = {DEBUG:false, INFO:true, WARNING:true, ERROR:true};
 document.querySelectorAll('[data-lv]').forEach(b => b.onclick = () => {
   lvOn[b.dataset.lv] = !lvOn[b.dataset.lv];

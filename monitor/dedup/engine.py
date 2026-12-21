@@ -20,13 +20,13 @@
 
 import time
 from collections import Counter, deque
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, Optional
 
 from loguru import logger
 
 from . import fingerprint as FP
-from ..core.platform import DISPLAY_NAME as PLATFORM_NAME, attr as _plat_attr
+from ..core.platform import attr as _plat_attr
 from .registry import SourceRegistry
 from .ledger import Ledger
 

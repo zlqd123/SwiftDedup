@@ -37,7 +37,7 @@ class MaintenanceScheduler:
     都支持**网页热改**：每轮 tick 前重读 config.yaml，保存即生效，无需重启进程。
     """
 
-    def __init__(self, config, backends: Dict["str", "BrowserManager"], hub_browser):
+    def __init__(self, config, backends: Dict[str, object], hub_browser):
         self.config = config
         self.backends = backends            # platform -> BrowserManager（各平台已适配版）
         self.hub = hub_browser              # HubBrowser：唯一持有 playwright/context

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>__PAGE_TITLE__</title>
+<link rel="stylesheet" href="/ui/assets/common.css">
+<script src="/ui/assets/common.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" title="__BRAND__">
+      <span class="brand-logo" aria-hidden="true"><img src="/ui/assets/logo.png" alt="" width="64" height="43"></span>
+      <span class="brand-name">__BRAND__</span>
+    </div>
+    __NAV__
+    <div class="topbar-tools">
+      <button class="theme-toggle" id="themeToggle" type="button" title="主题：跟随系统" aria-label="切换主题">
+        <span class="theme-ico" aria-hidden="true">☀</span>
+        <span class="theme-label">跟随</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+<h1>__H1__ <span class="tstamp" id="tstamp">--:--:--</span></h1>
+
+<div style="margin-bottom:12px" id="hdr"></div>
+
+<div class="row">
+  <div class="panel">
+    <h2>总览</h2>
+    <dl class="kv" id="sys"></dl>
+  </div>
+  <div class="panel">
+    <h2>重要事件</h2>
+    <div id="events" class="maxbox"></div>
+  </div>
+  <div class="panel" id="othersPanel" style="display:none">
+    <h2>非关注账号(本次启动新捕捉)</h2>
+    <div class="table-wrap"><table id="othert"><thead><tr>
+      <th>账号</th><th>新增</th><th>最近捕捉</th>
+    </tr></thead><tbody></tbody></table></div>
+  </div>
+</div>
+
+<div class="panel" style="margin-top:12px">
+  <h2>关注账号</h2>
+  <div class="table-wrap"><table id="acct"><thead><tr>
+    <th>账号</th><th>UID</th><th>请求数</th><th>新增</th><th>__LATEST_LABEL__</th>
+  </tr></thead><tbody></tbody></table></div>
+</div>
+
+<div class="panel" style="margin-top:12px">
+  <h2>实时日志(SSE)</h2>
+  <div class="ctl">
+    <button class="btn on" id="pause">暂停滚动</button>
+    <button class="btn on" data-lv="DEBUG">DEBUG</button>
+    <button class="btn on" data-lv="INFO">INFO</button>
+    <button class="btn on" data-lv="WARNING">WARN</button>
+    <button class="btn on" data-lv="ERROR">ERROR</button>
+    <input id="q" placeholder="搜索关键字…">
+    <span class="pill" id="preset">显示 0 / 总 0</span>
+  </div>
+  <div class="live-log" id="log"></div>
+</div>
+</main>
+<script src="/ui/assets/platform-dashboard.js"></script>
+<script>
+window.__DASHBOARD__ = __CONFIG_JSON__;
+__PLATFORM_JS__
+SwiftDashboard.start();
+</script>
+</body>
+</html>

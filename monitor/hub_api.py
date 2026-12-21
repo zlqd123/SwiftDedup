@@ -40,6 +40,7 @@ class HubAPIServer:
         self._ui_assets = {
             'common.css': 'text/css',
             'common.js': 'application/javascript',
+            'platform-dashboard.js': 'application/javascript',
             'logo.png': 'image/png',
         }
 

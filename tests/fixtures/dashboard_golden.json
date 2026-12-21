@@ -1,0 +1,58 @@
+{
+  "bili": {
+    "top": [
+      "accounts",
+      "api",
+      "date",
+      "events",
+      "others",
+      "page_level",
+      "push_total",
+      "skip",
+      "system",
+      "ts",
+      "uptime"
+    ],
+    "system": [
+      "engine",
+      "feed_captured",
+      "feed_count",
+      "feed_update_pending",
+      "headless",
+      "memory",
+      "page_alive",
+      "port",
+      "restart",
+      "seen_count",
+      "starts",
+      "watchdog_reloads"
+    ]
+  },
+  "weibo": {
+    "top": [
+      "accounts",
+      "api",
+      "date",
+      "events",
+      "filter",
+      "others",
+      "page_level",
+      "push_total",
+      "system",
+      "ts",
+      "uptime"
+    ],
+    "system": [
+      "engine",
+      "heartbeat_age",
+      "heartbeat_count",
+      "heartbeat_ts",
+      "memory",
+      "page_alive",
+      "port",
+      "push_status",
+      "starts",
+      "watchdog_reloads"
+    ]
+  }
+}

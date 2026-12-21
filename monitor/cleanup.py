@@ -162,7 +162,7 @@ class CleanupScheduler:
         self.enabled = bool(cleanup_cfg.get('enabled', True))
         self._jobs: Dict[str, CleanupJob] = {}
         # 框架级启动任务：判重指纹裁剪（在 Ledger 加载之前跑一次）
-        data_root = Path(getattr(config, 'data_root', './data'))
+        data_root = Path(config.data_root)
         self.register(CleanupJob(
             name='dedup-ledger',
             interval=86400,

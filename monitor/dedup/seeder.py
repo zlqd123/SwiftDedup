@@ -9,10 +9,9 @@
 幂等：seed_state.json 记载已播种的 pid 集合摘要；重跑自动跳过已量化条目。
 """
 
-import json
 import time
 from pathlib import Path
-from typing import Dict, Iterable
+from typing import Dict
 
 from loguru import logger
 
