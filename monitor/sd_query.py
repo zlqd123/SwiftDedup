@@ -2,7 +2,9 @@
 
 """SD 聚合查询 / 订阅流（SDHub 的查询侧 mixin）。"""
 
+import asyncio
 import html as _html
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -78,6 +80,17 @@ def _escape_html_text(text: str, images: List[str]) -> str:
     for img in images or []:
         body += f'<img src="{esc(img)}" loading="lazy"/>'
     return body
+
+
+def _first_sentence(text: str) -> str:
+    """日志卡片只展示正文首句：按中文/英文句末标点切分。"""
+    t = (text or '').replace('\u200b', '').strip()
+    if not t:
+        return ''
+    m = re.search(r'[。！？!?]', t)
+    if m:
+        return t[:m.end()].strip()
+    return t.splitlines()[0].strip()
 
 
 class SDQueryMixin:
@@ -156,6 +169,147 @@ class SDQueryMixin:
             'released': bool(rec.get('released')),
         }
 
+
+    # ---------- 判重日志时间轴（关联推文对照） ----------
+
+    def _card_nickname(self, platform: str, uid: str) -> str:
+        svc = (getattr(self, 'services', None) or {}).get(platform)
+        storage = getattr(svc, 'storage', None) if svc else None
+        fn = getattr(storage, 'get_nickname', None) if storage else None
+        if fn is not None:
+            try:
+                name = fn(str(uid))
+                if name:
+                    return str(name)
+            except Exception:
+                pass
+        return str(uid)
+
+    def _card_user_url(self, platform: str, uid: str) -> str:
+        fn = _plat_attr(platform, 'user_url')
+        if fn is None:
+            return ''
+        try:
+            return fn(str(uid)) or ''
+        except Exception as e:
+            logger.debug(f'[sd] 用户主页链接构造失败 {platform}/{uid}: {e!r}')
+            return ''
+
+    def _card_post_url(self, platform: str, post, pid: str, uid: str) -> str:
+        if post:
+            try:
+                link, _ = _post_link(platform, post, pid)
+                if link:
+                    return link
+            except Exception:
+                pass
+        fn = _plat_attr(platform, 'post_link')
+        if fn is not None:
+            try:
+                # 缓存已过期时，插件仍可按平台/帖子id给出可访问的兜底链接
+                link, _ = fn(str(uid), {'id': pid, 'idstr': pid, 'pid': pid})
+                if link:
+                    return link
+            except Exception as e:
+                logger.debug(f'[sd] 推文链接构造失败 {platform}/{pid}: {e!r}')
+        return ''
+
+    async def _build_log_card(self, rec: dict, event_text: str = '') -> dict:
+        platform = str(rec.get('platform') or '')
+        pid = str(rec.get('pid') or '')
+        uid = str(rec.get('uid') or '')
+        post = await self._load_post(platform, uid, pid)
+        text = self._platform_text(platform, post, '') if post else ''
+        if not text:
+            # 平台缓存超过保留期时，使用判重日志中原样保存的摘要快照
+            text = event_text or ''
+        return {
+            'platform': platform,
+            'pid': pid,
+            'uid': uid,
+            'nickname': self._card_nickname(platform, uid),
+            't': rec.get('t') or 0,
+            'sentence': _first_sentence(text),
+            'user_link': self._card_user_url(platform, uid),
+            'post_link': self._card_post_url(platform, post, pid, uid),
+            'released': bool(rec.get('released')) if rec.get('role') == 'alias' else False,
+        }
+
+    async def log_timeline(self, limit: int = 24) -> dict:
+        """把判重日志整理成时间轴分组：左=去重后结果，右=被去重结果（全部别名）。"""
+        events = self.ledger.read_log(2000)
+        event_text = {}
+        group_event_ts = {}
+        other = []
+        for ev in events:
+            kind = ev.get('kind')
+            if kind not in ('canonical', 'duplicate', 'released'):
+                other.append(ev)
+                continue
+            platform = str(ev.get('platform') or '')
+            pid = str(ev.get('pid') or '')
+            if kind == 'canonical':
+                target = (platform, pid)
+            else:
+                dup_of = ev.get('dup_of') or {}
+                target = (str(dup_of.get('platform') or ''),
+                          str(dup_of.get('pid') or ''))
+            if kind in ('canonical', 'duplicate') and ev.get('text'):
+                event_text.setdefault((platform, pid), ev['text'])
+            ts = float(ev.get('time') or ev.get('t') or 0)
+            if target[0] and target[1]:
+                group_event_ts[target] = max(group_event_ts.get(target, 0.0), ts)
+
+        canonical = {}
+        aliases = {}
+        for rec in self.ledger.alias.values():
+            role = rec.get('role')
+            if role == 'canonical':
+                canonical[(str(rec.get('platform') or ''),
+                           str(rec.get('pid') or ''))] = rec
+            elif role == 'alias':
+                dup_of = rec.get('dup_of') or {}
+                key = (str(dup_of.get('platform') or ''),
+                       str(dup_of.get('pid') or ''))
+                if key[0] and key[1]:
+                    aliases.setdefault(key, []).append(rec)
+
+        groups_meta = []
+        for key, rec in canonical.items():
+            if not key[0] or not key[1]:
+                continue
+            dups = aliases.get(key, [])
+            ts = group_event_ts.get(key)
+            if not ts:
+                ts = max([float(rec.get('t') or 0)]
+                         + [float(d.get('t') or 0) for d in dups])
+            groups_meta.append((ts, key, rec, dups))
+        groups_meta.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
+        has_more = len(groups_meta) > limit
+        selected = list(reversed(groups_meta[:limit]))
+
+        async def _build_group(item):
+            ts, key, rec, dups = item
+            dups = sorted(dups, key=lambda d: (float(d.get('t') or 0),
+                                               str(d.get('pid') or '')))
+            tasks = [self._build_log_card(rec, event_text.get(key, ''))]
+            tasks += [
+                self._build_log_card(
+                    d, event_text.get((str(d.get('platform') or ''),
+                                       str(d.get('pid') or '')), ''))
+                for d in dups
+            ]
+            cards = await asyncio.gather(*tasks)
+            return {
+                'key': f'{key[0]}:{key[1]}',
+                'time': ts,
+                'canonical': cards[0],
+                'duplicates': list(cards[1:]),
+            }
+
+        groups = await asyncio.gather(*(_build_group(item) for item in selected))
+        return {'groups': list(groups), 'has_more': has_more,
+                'other_events': other[:80]}
 
     async def list_sources(self, request):
         out = []

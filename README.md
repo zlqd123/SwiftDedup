@@ -105,7 +105,7 @@ SwiftDedup/
 | `/ui/config/` | 配置编辑（多数项需重启进程生效；另有少数项可热改） |
 | `/ui/opener/` | 操作账号页（打开账号页 / 二维码） |
 | `/ui/opener/{平台}` | 让共享浏览器打开指定平台的账号主页 |
-| `/ui/sd/` | 信源管理面板（信源编排 / 判重日志 / 别名账本 / 抓取名单） |
+| `/ui/sd/` | 信源管理面板（信源编排 / 判重日志关联时间轴 / 别名账本 / 抓取名单） |
 | `/ui/events/` | 信源事件面板（重要事件流 / 判重明细） |
 | `/ui/{平台}/` | 平台自有监控面板（由平台插件注册，见插件仓文档） |
 
@@ -158,7 +158,8 @@ SwiftDedup/
 |---|---|---|
 | `/api/sd/status` | GET | 引擎状态 / 播种状态 / 未认领计数（读前自动做映射文件热重载检查） |
 | `/api/sd/seed` | POST | 触发历史缓存播种；body `{force: true}` 可强制重播 |
-| `/api/sd/log/dedup?limit=` | GET | 判重日志（倒序，含 80 字内容快照） |
+| `/api/sd/log/dedup?limit=` | GET | 判重日志原始事件（倒序，含 80 字内容快照） |
+| `/api/sd/log/dedup?timeline=1&limit=` | GET | 判重关联时间轴分组（去重后结果 + 被去重结果，默认 24 组、上限 500） |
 | `/api/sd/release` | POST | 放行重复帖进订阅流；body `{platform, post_id}` |
 | `/api/sd/source` | POST | 新建信源；body `{id?, name}` |
 | `/api/sd/source/{sid}` | PATCH | 信源编辑：`{name}` 改名、`{accounts: {平台:[uid]}}` 关联账号（换源自动重发聚合号 D19）、`{dedup: bool}` 分组判重开关 |

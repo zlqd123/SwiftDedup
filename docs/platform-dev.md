@@ -107,7 +107,8 @@ def create_service(self, platform_config, hub_browser) -> Service
 | `forward_note` | (post) → str | 管理页转发帖卡片 | 转发补引说明，无则空串 |
 | `lottery_filtered` | (post) → bool | engine 播种口径 | True=转发抽奖结果帖，判重/播种忽略 |
 | `image_urls` | (post, base) → list[str] | 管理页图片列 | 图片直链（`base` 用于补相对地址） |
-| `post_link` | (uid, post) → (link, author) | 管理页帖子链接 | 帖子外链与作者页 |
+| `post_link` | (uid, post) → (link, author) | 管理页帖子链接 | 帖子外链与作者页；缓存过期时可按 id 给兜底链接 |
+| `user_url` | (uid) → str | 判重日志时间轴 | 用户主页链接（昵称蓝链），可选 |
 | `iter_seed_cache` | (path) → iter(lat, uid, post) | seeder.run() | 遍历平台旧缓存目录为 adr 播种 |
 
 调用顺序（判重 ingest 全链路）：

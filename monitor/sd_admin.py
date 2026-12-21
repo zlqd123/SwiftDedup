@@ -41,6 +41,9 @@ class SDAdminMixin:
 
 
     async def api_log(self, request):
+        if request.query.get('timeline', '').lower() in ('1', 'true', 'yes'):
+            limit = self._int(request, 'limit', 24, 1, 500)
+            return web.json_response(await self.log_timeline(limit))
         limit = self._int(request, 'limit', 200, 1, 2000)
         return web.json_response({'events': self.ledger.read_log(limit)})
 
